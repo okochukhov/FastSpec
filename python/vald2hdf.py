@@ -173,10 +173,60 @@ def _find_subgroup_ls(econfig, start):
     return None, None, None
 
 
+# Parts of a JJ configuration string (items between dots): a parent term such
+# as "(2D<5/2>)" or "(3P*)", or an orbital such as "6p", "6s2", "6p<3/2>".
+_JJ_TERM = re.compile(r'\((\d+)([A-Z])[^<)]*(<[^>]*>)?\)$')
+_JJ_ORBITAL = re.compile(r'(\d+)([a-z])(\d*)(<[^>]*>)?$')
+
+
+def _jj_groups(econfig):
+    """Split a configuration string into its groups.
+
+    Returns a list of [L, S, whole, marked] per group, or None if an item cannot
+    be parsed.  ``whole`` is True for a group that can couple as a unit (a parent
+    term, a lone electron or a single hole, the latter two with s = 1/2) and
+    ``marked`` is True when the group's J is given in angle brackets, either
+    attached ("6p<3/2>", "(2D<5/2>)") or as the next item ("7p.<1/2>").
+    Closed shells ("6s2", "5d10") are left out.
+    """
+    groups = []
+    for item in econfig.split('.'):
+        if not item:
+            continue
+        if item.startswith('<'):
+            if groups:
+                groups[-1][3] = True
+            continue
+        m = _JJ_TERM.match(item)
+        if m:
+            if m.group(2) not in LVAL:
+                return None
+            groups.append([LVAL.index(m.group(2)), (int(m.group(1)) - 1.0) / 2.0,
+                           True, m.group(3) is not None])
+            continue
+        m = _JJ_ORBITAL.match(item)
+        if not m or m.group(2) not in LVAL_LOWER:
+            return None
+        l = LVAL_LOWER.index(m.group(2))
+        occ = int(m.group(3)) if m.group(3) else 1
+        if occ == 2 * (2 * l + 1):
+            continue                      # closed shell: no angular momentum
+        groups.append([l, 0.5, occ in (1, 4 * l + 1), m.group(4) is not None])
+    return groups
+
+
 def get_jj_numbers(config):
     """Return (L1, S1, J1, L2, S2, J2) for a level in JJ coupling.
 
     Any component being None signals a parse failure. Covers the J1-J2, J1-j and j-j sub-cases.
+    J1 and J2 come from the term symbol "(J1,J2)".  The outer group (L2, S2) is
+    the last group of the configuration (a parent term, a lone electron or a
+    single hole).  The core (L1, S1) is the nearest preceding group whose J is
+    given in angle brackets, or, if there is none, the nearest preceding group
+    that couples as a unit.  Other electrons and closed shells between the two
+    are skipped, e.g. "4f9.(6H*<15/2>).6s2.6p<3/2> (15/2,3/2)" -> core 6H, outer 6p;
+    "5d9.(2D<3/2>).6s.6p.(3P<0>) (3/2,0)" -> core 2D, outer 3P;
+    "5d10.6p.7s (1/2,1/2)" -> 6p and 7s.
     """
     tokens = config.split()
     if len(tokens) < 2:
@@ -196,14 +246,14 @@ def get_jj_numbers(config):
     if J1 is None or J2 is None:
         return (None,) * 6
 
-    # L2 (and possibly S2) from the innermost / last (sub)group.
-    i2, L2, S2 = _find_subgroup_ls(econfig, len(econfig) - 1)
-    if i2 is None or L2 is None or S2 is None:
+    groups = _jj_groups(econfig)
+    if not groups or len(groups) < 2 or not groups[-1][2]:
         return (None,) * 6
-    # L1 (and possibly S1) from the (sub)group preceding L2.
-    _, L1, S1 = _find_subgroup_ls(econfig, i2 - 1)
-    if L1 is None or S1 is None:
+    L2, S2 = groups[-1][:2]
+    core = [g for g in groups[:-1] if g[3]] or [g for g in groups[:-1] if g[2]]
+    if not core:
         return (None,) * 6
+    L1, S1 = core[-1][:2]
     return L1, S1, J1, L2, S2, J2
 
 
