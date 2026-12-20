@@ -4,10 +4,11 @@
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
 ! ioutils.f90: input/output routines - parsing of the keyword-driven input parameter file,
-! reading atomic and molecular line lists in HDF5 format, reading ASCII magnetic (.z) line
-! lists with Zeeman splitting patterns, reading model atmospheres in .krz format, writing
-! binary output files (opacities, intensity and flux spectra), and reading previously
-! computed opacity and intensity files
+! reading line lists (atomic, molecular and magnetic lists in HDF5 format, ASCII magnetic .z
+! lists with Zeeman splitting patterns), NLTE departure coefficients (ReadNLTE) and model
+! atmospheres in .krz format with optional depth-dependent abundances (ReadModel), writing
+! binary output files (opacities, line strengths, intensity and flux spectra), and reading
+! previously computed opacity and intensity files
 !
 ! =============================================================================================
 
@@ -27,17 +28,28 @@ MODULE IOUtils
   ! HDF5 library opened (repeated h5open_f may leave Ierr unset)
   LOGICAL :: H5Opened = .FALSE.
 
+  ! Readers of HDF5 group attributes and datasets
+  INTERFACE H5ReadAttr
+    MODULE PROCEDURE H5AttrInt, H5AttrR8, H5AttrStr
+  END INTERFACE H5ReadAttr
+  INTERFACE H5ReadData
+    MODULE PROCEDURE H5DataInt, H5DataR4, H5DataR8, H5DataStr, H5DataR4M
+  END INTERFACE H5ReadData
+
+  PRIVATE :: H5Start, H5Open, H5Close, H5ReadAttr, H5ReadData, H5DataLen, H5Select, H5Done, &
+             H5AttrInt, H5AttrR8, H5AttrStr, H5DataInt, H5DataR4, H5DataR8, H5DataStr, H5DataR4M
+
   CONTAINS
 
   ! Read the input file (keyword-driven format)
   SUBROUTINE ReadInputFile
 
-    INTEGER :: i, j, Ios, NfilesAlloc, Nmu_tmp, Nflags, MolBrdF, HydroF, Itmp
+    INTEGER :: i, j, Ios, NfilesAlloc, Nmu_tmp, Nflags, MolBrdF, HydroF, ScatF, Itmp
     CHARACTER(1024) :: Line, Key, Val, NextLine
-    LOGICAL :: HasEqual, GotNext, GotWave, GotSave, GotLines, GotModel, SetNodes, GivenIn(99)
+    LOGICAL :: HasEqual, GotNext, GotWave, GotSave, GotLines, GotModel, SetNodes, GivenIn(99), NlteExist
     REAL(8) :: MH, AbundIn(99)
 
-    CHARACTER(1024), ALLOCATABLE :: TmpFiles(:)
+    CHARACTER(1024), ALLOCATABLE :: TmpFiles(:), TmpNlte(:)
     CHARACTER(64), ALLOCATABLE :: TmpCodes(:)
     INTEGER, ALLOCATABLE :: TmpTypes(:), MuPerm(:)
     REAL(8), ALLOCATABLE :: Btmp(:), Rtmp(:)
@@ -55,7 +67,7 @@ MODULE IOUtils
 
     ! Initial allocation for line lists
     NfilesAlloc = 16
-    ALLOCATE(TmpFiles(NfilesAlloc), TmpCodes(NfilesAlloc), TmpTypes(NfilesAlloc))
+    ALLOCATE(TmpFiles(NfilesAlloc), TmpNlte(NfilesAlloc), TmpCodes(NfilesAlloc), TmpTypes(NfilesAlloc))
     Nfiles = 0
 
     ! Open the input file
@@ -152,8 +164,9 @@ MODULE IOUtils
         IF (LEN_TRIM(Val) > 0) THEN
           ! Parse first entry from same line as keyword
           Nfiles = Nfiles + 1
-          IF (Nfiles > NfilesAlloc) CALL GrowLineArrays(TmpFiles, TmpCodes, TmpTypes, NfilesAlloc)
-          CALL ParseLineEntry(Val, TmpCodes(Nfiles), TmpFiles(Nfiles), TmpTypes(Nfiles), Ios)
+          IF (Nfiles > NfilesAlloc) CALL GrowLineArrays(TmpFiles, TmpNlte, TmpCodes, TmpTypes, NfilesAlloc)
+          CALL ParseLineEntry(Val, TmpCodes(Nfiles), TmpFiles(Nfiles), &
+                              TmpNlte(Nfiles), TmpTypes(Nfiles), Ios)
           IF (Ios /= 0) CALL ErrStop('ReadInputFile: wrong format of line list entry: ' // TRIM(Val), Inpfile)
         END IF
         ! Read subsequent line list entries
@@ -182,8 +195,9 @@ MODULE IOUtils
 
           ! Parse line list entry
           Nfiles = Nfiles + 1
-          IF (Nfiles > NfilesAlloc) CALL GrowLineArrays(TmpFiles, TmpCodes, TmpTypes, NfilesAlloc)
-          CALL ParseLineEntry(Line, TmpCodes(Nfiles), TmpFiles(Nfiles), TmpTypes(Nfiles), Ios)
+          IF (Nfiles > NfilesAlloc) CALL GrowLineArrays(TmpFiles, TmpNlte, TmpCodes, TmpTypes, NfilesAlloc)
+          CALL ParseLineEntry(Line, TmpCodes(Nfiles), TmpFiles(Nfiles), &
+                              TmpNlte(Nfiles), TmpTypes(Nfiles), Ios)
           IF (Ios /= 0) CALL ErrStop('ReadInputFile: wrong format of line list entry: ' // TRIM(Line), Inpfile)
         END DO
         GotLines = .TRUE.
@@ -369,6 +383,30 @@ MODULE IOUtils
           CALL ErrStop('ReadInputFile: unknown Hydrostat flag in: ' // TRIM(Val), Inpfile)
         END IF
 
+      ! Coherent continuum scattering in the source function
+      CASE ('SCATTERING')
+        READ(Val, *, IOSTAT=Ios) ScatF
+        IF (Ios /= 0) CALL ErrStop('ReadInputFile: could not parse Scattering flag from: ' // TRIM(Val), Inpfile)
+        IF (ScatF == 1) THEN
+          Scattering = .TRUE.
+        ELSE IF (ScatF == 0) THEN
+          Scattering = .FALSE.
+        ELSE
+          CALL ErrStop('ReadInputFile: unknown Scattering flag in: ' // TRIM(Val), Inpfile)
+        END IF
+
+      ! Isothermal slab above the top layer of the model
+      CASE ('TOPBOUNDARY')
+        READ(Val, *, IOSTAT=Ios) TopBoundary
+        IF (Ios /= 0) CALL ErrStop('ReadInputFile: could not parse TopBoundary parameter from: ' // TRIM(Val), Inpfile)
+        IF (TopBoundary < 0 .OR. TopBoundary > 2) CALL ErrStop('ReadInputFile: TopBoundary outside range 0 to 2', Inpfile)
+
+      ! Maximum time to wait for a missing NLTE departure coefficient file
+      CASE ('NLTEWAIT')
+        READ(Val, *, IOSTAT=Ios) NlteWait
+        IF (Ios /= 0) CALL ErrStop('ReadInputFile: could not parse NlteWait parameter from: ' // TRIM(Val), Inpfile)
+        IF (NlteWait < 0) CALL ErrStop('ReadInputFile: negative NlteWait', Inpfile)
+
       ! Unknown keyword stop
       CASE DEFAULT
         CALL ErrStop('ReadInputFile: unknown keyword: ' // TRIM(Key), Inpfile)
@@ -409,6 +447,9 @@ MODULE IOUtils
     ! Prevent inconsistent OutFlag(5) and Nmu
     IF (Nmu < 2 .AND. OutFlags(5) == 1) CALL ErrStop('ReadInputFile: need NMU>=2 to calculate flux spectra')
 
+    ! continuum scattering only acts in the radiative transfer
+    IF (Nmu < 1) Scattering = .FALSE.
+
     ! Validate the length of the magnetic field vector against the chosen frame
     IF (BfieldSet) THEN
       IF (Bframe == 2) THEN
@@ -438,11 +479,24 @@ MODULE IOUtils
     END IF
 
     ! Copy line list data to module arrays
-    ALLOCATE(LineListFiles(Nfiles), LineListType(Nfiles), MolCodeStd(Nfiles), GfScale(Nfiles))
+    ALLOCATE(LineListFiles(Nfiles), NlteFiles(Nfiles), LineListType(Nfiles), &
+             MolCodeStd(Nfiles), GfScale(Nfiles))
     DO i = 1, Nfiles
       LineListFiles(i) = TmpFiles(i)
+      NlteFiles(i) = TmpNlte(i)
       MolCodeStd(i) = TmpCodes(i)
       LineListType(i) = TmpTypes(i)
+
+      ! NLTE departure coefficients: atomic line lists only, HDF5 file; may appear later with NlteWait
+      IF (LEN_TRIM(NlteFiles(i)) > 0) THEN
+        IF (TmpTypes(i) /= 0) CALL ErrStop('ReadInputFile: NLTE departure coefficients given ' // &
+                                           'for molecular line list ' // TRIM(TmpFiles(i)))
+        INQUIRE(FILE=TRIM(NlteFiles(i)), EXIST=NlteExist)
+        IF (NlteWait == 0 .OR. NlteExist) THEN
+          IF (.NOT. IsHDF5(NlteFiles(i))) CALL ErrStop('ReadInputFile: NLTE departure coefficient ' // &
+                                                       'file is not HDF5: ' // TRIM(NlteFiles(i)))
+        END IF
+      END IF
 
       ! gf factor of a non-molecular list: optional number after '-', 0 <= factor <= 1
       GfScale(i) = 1d0
@@ -455,7 +509,7 @@ MODULE IOUtils
           CALL ErrStop('ReadInputFile: gf factor in line list code outside [0,1]: ' // TRIM(TmpCodes(i)))
       END IF
     END DO
-    DEALLOCATE(TmpFiles, TmpCodes, TmpTypes)
+    DEALLOCATE(TmpFiles, TmpNlte, TmpCodes, TmpTypes)
 
     ! Full output file names
     OutputFiles = TRIM(OutPrefix) // OutputFiles
@@ -463,13 +517,13 @@ MODULE IOUtils
   END SUBROUTINE ReadInputFile
 
   ! Grow line list arrays when needed
-  SUBROUTINE GrowLineArrays(Files, Codes, Types, NAlloc)
-    CHARACTER(1024), ALLOCATABLE, INTENT(INOUT) :: Files(:)
+  SUBROUTINE GrowLineArrays(Files, Nlte, Codes, Types, NAlloc)
+    CHARACTER(1024), ALLOCATABLE, INTENT(INOUT) :: Files(:), Nlte(:)
     CHARACTER(64), ALLOCATABLE, INTENT(INOUT) :: Codes(:)
     INTEGER, ALLOCATABLE, INTENT(INOUT) :: Types(:)
     INTEGER, INTENT(INOUT) :: NAlloc
 
-    CHARACTER(1024), ALLOCATABLE :: TmpF(:)
+    CHARACTER(1024), ALLOCATABLE :: TmpF(:), TmpN(:)
     CHARACTER(64), ALLOCATABLE :: TmpC(:)
     INTEGER, ALLOCATABLE :: TmpT(:)
     INTEGER :: OldSize
@@ -477,28 +531,31 @@ MODULE IOUtils
     OldSize = NAlloc
     NAlloc = NAlloc * 2
 
-    ALLOCATE(TmpF(NAlloc), TmpC(NAlloc), TmpT(NAlloc))
+    ALLOCATE(TmpF(NAlloc), TmpN(NAlloc), TmpC(NAlloc), TmpT(NAlloc))
     TmpF(1:OldSize) = Files
+    TmpN(1:OldSize) = Nlte
     TmpC(1:OldSize) = Codes
     TmpT(1:OldSize) = Types
 
     CALL MOVE_ALLOC(TmpF, Files)
+    CALL MOVE_ALLOC(TmpN, Nlte)
     CALL MOVE_ALLOC(TmpC, Codes)
     CALL MOVE_ALLOC(TmpT, Types)
   END SUBROUTINE GrowLineArrays
 
-  ! Parse a single line list entry (MolCode FilePath)
-  SUBROUTINE ParseLineEntry(Line, Code, FilePath, FileType, Ios)
+  ! Parse a single line list entry (MolCode FilePath [NltePath])
+  SUBROUTINE ParseLineEntry(Line, Code, FilePath, NltePath, FileType, Ios)
     CHARACTER(*), INTENT(IN) :: Line
-    CHARACTER(*), INTENT(OUT) :: Code, FilePath
+    CHARACTER(*), INTENT(OUT) :: Code, FilePath, NltePath
     INTEGER, INTENT(OUT) :: FileType, Ios
 
     INTEGER :: j
-    CHARACTER(1024) :: Trimmed
+    CHARACTER(1024) :: Trimmed, Rest
 
     Ios = 0
     Code = ''
     FilePath = ''
+    NltePath = ''
     FileType = 0
 
     Trimmed = ADJUSTL(Line)
@@ -509,20 +566,52 @@ MODULE IOUtils
     END IF
 
     Code = ADJUSTL(Trimmed(1:j-1))
-    FilePath = ADJUSTL(Trimmed(j:))
-    IF (LEN_TRIM(FilePath) == 0) Ios = 1
+
+    ! line list file and optional NLTE departure coefficient file
+    Rest = ADJUSTL(Trimmed(j:))
+    CALL NextToken(Rest, FilePath)
+    CALL NextToken(Rest, NltePath)
+    IF (LEN_TRIM(FilePath) == 0 .OR. LEN_TRIM(Rest) > 0) Ios = 1
 
     IF (Code(1:1) == '-') THEN
       FileType = 0  ! mixed atomic HDF5 line list from VALD or *.z mixed atomic molecular line list
     ELSE
       FileType = 1  ! individual molecular HDF5 from TS
     END IF
+
+  CONTAINS
+
+    ! Extract the next blank-separated or quoted token from S
+    SUBROUTINE NextToken(S, Token)
+      CHARACTER(*), INTENT(INOUT) :: S
+      CHARACTER(*), INTENT(OUT) :: Token
+      INTEGER :: k
+
+      Token = ''
+      S = ADJUSTL(S)
+      IF (LEN_TRIM(S) == 0) RETURN
+      IF (S(1:1) == '''' .OR. S(1:1) == '"') THEN
+        k = INDEX(S(2:), S(1:1))
+        IF (k == 0) THEN
+          Ios = 1
+          S = ''
+          RETURN
+        END IF
+        Token = S(2:k)
+        S = ADJUSTL(S(k+2:))
+      ELSE
+        k = INDEX(S, ' ')
+        Token = S(1:k-1)
+        S = ADJUSTL(S(k:))
+      END IF
+    END SUBROUTINE NextToken
+
   END SUBROUTINE ParseLineEntry
 
   ! Read a FastSpec line list in HDF5 format. Supports single-species molecular lists,
   ! multi-species atomic line list, and magnetic multi-species atomic line list
   SUBROUTINE ReadHDF(File, ReadFull, MolName, MolIon, MolCode, &
-                     Natom, Eluniq, Iouniq, Idxmap, Mag, Mol)
+                     Natom, Eluniq, Iouniq, Idxmap, Mag, Mol, Irec, Nrec, Wvac)
 
     USE LineData
     USE hdf5
@@ -535,14 +624,12 @@ MODULE IOUtils
     INTEGER,       INTENT(OUT), OPTIONAL :: Natom
     CHARACTER(*),  POINTER,     OPTIONAL :: Eluniq(:)
     INTEGER,       POINTER,     OPTIONAL :: Iouniq(:), Idxmap(:)
-    LOGICAL,       INTENT(OUT), OPTIONAL :: Mag, Mol
+    LOGICAL,       INTENT(OUT), OPTIONAL :: Mag, Mol, Wvac
+    INTEGER,       INTENT(OUT), OPTIONAL :: Nrec
+    INTEGER, ALLOCATABLE, INTENT(OUT), OPTIONAL :: Irec(:)
 
     ! HDF5 handles
-    INTEGER(HID_T) :: Fid, Gid, Attr, Memstr, Dcol, Dspace, Memspace
-
-    ! Size and kind helpers for HDF5 API
-    INTEGER(HSIZE_T) :: Adims(1), Dims(1), Maxdims(1), Start(1), Count(1), Memdims(1)
-    INTEGER(SIZE_T)  :: Len_sz
+    INTEGER(HID_T) :: Fid, Gid
 
     ! Working variables and buffers
     INTEGER :: Ierr, Wl_vac
@@ -566,30 +653,15 @@ MODULE IOUtils
     MolCode = ''
     MolIon  = 0
     IF (PRESENT(Mag)) Mag = .FALSE.
+    IF (PRESENT(Nrec)) Nrec = 0
+    IF (PRESENT(Wvac)) Wvac = .FALSE.
 
     ! Check that file exists
     INQUIRE(FILE=TRIM(ADJUSTL(File)), EXIST=Exists)
     IF (.NOT. Exists) CALL ErrStop('ReadHDF: file not found: ' // TRIM(ADJUSTL(File)))
 
-    ! Open HDF5 library once and suppress automatic error messages
-    IF (.NOT. H5Opened) THEN
-      CALL h5open_f(Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5open_f failed'
-      H5Opened = .TRUE.
-    END IF
-    CALL h5eset_auto_f(0, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5eset_auto_f failed'
-
-    ! The HDF5 library is deliberately never shut down with h5close_f. Closing 
-    ! and reopening it leaves the initialisation guard of h5open_f set on some
-    ! compilers (ifort) due to a bug in HDF5 library. HDF5 frees everything 
-    ! at program exit anyway.
-
     ! Open HDF5 file and the /Lines group (columnar layout)
-    CALL h5fopen_f(TRIM(File), H5F_ACC_RDONLY_F, Fid, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5fopen_f failed'
-    CALL h5gopen_f(Fid, GrpPath, Gid, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: group "/Lines" not found (expected columnar HDF5 format)'
+    CALL H5Open(File, GrpPath, Fid, Gid, 'ReadHDF')
 
     ! Detect the species source: a multi-species (atomic) list carries an EL
     ! column dataset; a single-species (molecular) list does not.
@@ -624,34 +696,12 @@ MODULE IOUtils
     IF (PRESENT(Mag)) Mag = IsMag
     IF (PRESENT(Mol)) Mol = IsMol
 
-    ! Attribute dataspace is scalar
-    Adims(1) = 1_HSIZE_T
-
     IF (IsMol) THEN
 
       ! Single-species (molecular): species from ID, ION, NAME group attributes
-      CALL h5aopen_f(Gid, 'ID', Attr, Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(ID) failed'
-      CALL h5tcopy_f(H5T_FORTRAN_S1, Memstr, Ierr)
-      Len_sz = INT(LEN(MolCode), KIND=SIZE_T)
-      CALL h5tset_size_f(Memstr, Len_sz, Ierr)
-      CALL h5aread_f(Attr, Memstr, MolCode, Adims, Ierr)
-      CALL h5tclose_f(Memstr, Ierr)
-      CALL h5aclose_f(Attr, Ierr)
-
-      CALL h5aopen_f(Gid, 'ION', Attr, Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(ION) failed'
-      CALL h5aread_f(Attr, H5T_NATIVE_INTEGER, MolIon, Adims, Ierr)
-      CALL h5aclose_f(Attr, Ierr)
-
-      CALL h5aopen_f(Gid, 'NAME', Attr, Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(NAME) failed'
-      CALL h5tcopy_f(H5T_FORTRAN_S1, Memstr, Ierr)
-      Len_sz = INT(LEN(MolName), KIND=SIZE_T)
-      CALL h5tset_size_f(Memstr, Len_sz, Ierr)
-      CALL h5aread_f(Attr, Memstr, MolName, Adims, Ierr)
-      CALL h5tclose_f(Memstr, Ierr)
-      CALL h5aclose_f(Attr, Ierr)
+      CALL H5ReadAttr(Gid, 'ID', MolCode, 'ReadHDF', File)
+      CALL H5ReadAttr(Gid, 'ION', MolIon, 'ReadHDF', File)
+      CALL H5ReadAttr(Gid, 'NAME', MolName, 'ReadHDF', File)
 
       ! Remove an occasional leading isotope number from the molecule name
       MolName = TRIM(StripIsotope(MolName))
@@ -660,49 +710,27 @@ MODULE IOUtils
     ELSE
 
       ! Multi-species (atomic): NAME must be 'atom'; also read the HFLAG marker
-      CALL h5aopen_f(Gid, 'NAME', Attr, Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(NAME) failed'
-      CALL h5tcopy_f(H5T_FORTRAN_S1, Memstr, Ierr)
-      Len_sz = INT(LEN(Name), KIND=SIZE_T)
-      CALL h5tset_size_f(Memstr, Len_sz, Ierr)
-      CALL h5aread_f(Attr, Memstr, Name, Adims, Ierr)
-      CALL h5tclose_f(Memstr, Ierr)
-      CALL h5aclose_f(Attr, Ierr)
+      CALL H5ReadAttr(Gid, 'NAME', Name, 'ReadHDF', File)
       Name = TRIM(Name)
       IF (Name(1:4) /= 'atom') STOP 'ReadHDF: incorrect HDF5 file format'
-
-      CALL h5aopen_f(Gid, 'HFLAG', Attr, Ierr)
-      IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(HFLAG) failed'
-      CALL h5aread_f(Attr, H5T_NATIVE_INTEGER, Hflag, Adims, Ierr)
-      CALL h5aclose_f(Attr, Ierr)
+      CALL H5ReadAttr(Gid, 'HFLAG', Hflag, 'ReadHDF', File)
 
     END IF
 
     ! Molecular metadata-only request: return the header now
     IF (IsMol .AND. .NOT. ReadFull) THEN
-      CALL h5gclose_f(Gid, Ierr)
-      CALL h5fclose_f(Fid, Ierr)
-      CALL h5eset_auto_f(1, Ierr)
-      ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
+      CALL H5Close(Fid, Gid)
       RETURN
     END IF
 
     ! Read WL_VAC (integer) for the air/vacuum convention
-    CALL h5aopen_f(Gid, 'WL_VAC', Attr, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(WL_VAC) failed'
-    CALL h5aread_f(Attr, H5T_NATIVE_INTEGER, Wl_vac, Adims, Ierr)
-    CALL h5aclose_f(Attr, Ierr)
+    CALL H5ReadAttr(Gid, 'WL_VAC', Wl_vac, 'ReadHDF', File)
+    IF (PRESENT(Wvac)) Wvac = (Wl_vac == 1)
 
     ! Read WMIN/WMAX (file wavelength range) and cull whole files that do not
     ! overlap the requested window, without reading any column.
-    CALL h5aopen_f(Gid, 'WMIN', Attr, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(WMIN) failed'
-    CALL h5aread_f(Attr, H5T_NATIVE_DOUBLE, Wmin, Adims, Ierr)
-    CALL h5aclose_f(Attr, Ierr)
-    CALL h5aopen_f(Gid, 'WMAX', Attr, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5aopen_f(WMAX) failed'
-    CALL h5aread_f(Attr, H5T_NATIVE_DOUBLE, Wmax, Adims, Ierr)
-    CALL h5aclose_f(Attr, Ierr)
+    CALL H5ReadAttr(Gid, 'WMIN', Wmin, 'ReadHDF', File)
+    CALL H5ReadAttr(Gid, 'WMAX', Wmax, 'ReadHDF', File)
 
     ! Convert the range to the calculation frame before the overlap test
     IF (Wl_vac == 1) THEN
@@ -711,10 +739,7 @@ MODULE IOUtils
     END IF
 
     IF (Wmax < Wstart .OR. Wmin > Wend) THEN
-      CALL h5gclose_f(Gid, Ierr)
-      CALL h5fclose_f(Fid, Ierr)
-      CALL h5eset_auto_f(1, Ierr)
-      ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
+      CALL H5Close(Fid, Gid)
       Nlines = 0
       IF (IsMol) THEN
         ALLOCATE(LinesM(0))
@@ -728,17 +753,12 @@ MODULE IOUtils
       RETURN
     END IF
 
-    ! Open the W column, query its length, and read it in full
-    CALL h5dopen_f(Gid, 'W', Dcol, Ierr)
-    IF (Ierr /= 0) STOP 'ReadHDF: h5dopen_f(/Lines/W) failed'
-    CALL h5dget_space_f(Dcol, Dspace, Ierr)
-    CALL h5sget_simple_extent_dims_f(Dspace, Dims, Maxdims, Ierr)
-    N = INT(Dims(1))
+    ! Query the length of the W column and read it in full
+    N = H5DataLen(Gid, 'W', 'ReadHDF', File)
+    IF (PRESENT(Nrec)) Nrec = N
     ALLOCATE(W(N), STAT=Ierr)
     IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (W)'
-    CALL h5dread_f(Dcol, H5T_NATIVE_DOUBLE, W, Dims, Ierr)
-    CALL h5sclose_f(Dspace, Ierr)
-    CALL h5dclose_f(Dcol, Ierr)
+    CALL H5ReadData(Gid, 'W', W, 'ReadHDF', File)
 
     ! Convert vacuum wavelengths to air
     IF (Wl_vac == 1) W = Vac2Air(W)
@@ -754,10 +774,7 @@ MODULE IOUtils
 
     ! Handle empty selection
     IF (I1 > I2 .OR. I1 > N .OR. I2 < 1) THEN
-      CALL h5gclose_f(Gid, Ierr)
-      CALL h5fclose_f(Fid, Ierr)
-      CALL h5eset_auto_f(1, Ierr)
-      ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
+      CALL H5Close(Fid, Gid)
       Nlines = 0
       IF (ALLOCATED(W)) DEALLOCATE(W)
       IF (IsMol) THEN
@@ -772,12 +789,8 @@ MODULE IOUtils
       RETURN
     END IF
 
-    ! Window parameters and in-memory dataspace for the column hyperslab reads
+    ! Window I1:I2 read from the other columns
     Nlines = I2 - I1 + 1
-    Start(1) = INT(I1 - 1, KIND=HSIZE_T)
-    Count(1) = INT(Nlines, KIND=HSIZE_T)
-    Memdims(1) = Count(1)
-    CALL h5screate_simple_f(1, Memdims, Memspace, Ierr)
 
     ! Slice W in memory
     ALLOCATE(Wsel(Nlines), STAT=Ierr)
@@ -790,11 +803,10 @@ MODULE IOUtils
       ! Molecular line data: E, LGGF, GRAD -> LinesM
       ALLOCATE(Esel(Nlines), Lggfsel(Nlines), Gradsel(Nlines), STAT=Ierr)
       IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (subset numeric)'
-      CALL ReadColR4('E', Esel)
-      CALL ReadColR4('LGGF', Lggfsel)
-      CALL ReadColR4('GRAD', Gradsel)
-      CALL h5sclose_f(Memspace, Ierr)
-      CALL h5gclose_f(Gid, Ierr)
+      CALL H5ReadData(Gid, 'E', Esel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'LGGF', Lggfsel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'GRAD', Gradsel, 'ReadHDF', File, I1)
+      CALL H5Close(Fid, Gid)
 
       ALLOCATE(LinesM(Nlines), STAT=Ierr)
       IF (Ierr /= 0) THEN
@@ -816,25 +828,18 @@ MODULE IOUtils
       IF (ALLOCATED(Esel))    DEALLOCATE(Esel)
       IF (ALLOCATED(Lggfsel)) DEALLOCATE(Lggfsel)
       IF (ALLOCATED(Gradsel)) DEALLOCATE(Gradsel)
-      CALL h5fclose_f(Fid, Ierr)
-      CALL h5eset_auto_f(1, Ierr)
-      ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
 
     ELSE
 
       ! Atomic list: EL and ION are needed in both modes
       ALLOCATE(Elsel(Nlines), Ionsel(Nlines), STAT=Ierr)
       IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (EL/ION)'
-      CALL ReadColStr('EL', Elsel)
-      CALL ReadColInt('ION', Ionsel)
+      CALL H5ReadData(Gid, 'EL', Elsel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'ION', Ionsel, 'ReadHDF', File, I1)
 
       ! Metadata-only request: build the unique-species inventory and return
       IF (.NOT. ReadFull) THEN
-        CALL h5sclose_f(Memspace, Ierr)
-        CALL h5gclose_f(Gid, Ierr)
-        CALL h5fclose_f(Fid, Ierr)
-        CALL h5eset_auto_f(1, Ierr)
-        ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
+        CALL H5Close(Fid, Gid)
 
         ! Filter out higher ions not supported by EOS
         idx = PACK([(i, i=1, Nlines)], Ionsel <= Maxion)
@@ -892,18 +897,18 @@ MODULE IOUtils
       ! Atomic full load: E, LGGF, GRAD, GQST, GVDW (+ JLO/JUP/GLO/GUP if magnetic)
       ALLOCATE(Esel(Nlines), Lggfsel(Nlines), Gradsel(Nlines), Gqstsel(Nlines), Gvdwsel(Nlines), STAT=Ierr)
       IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (subset numeric)'
-      CALL ReadColR4('E', Esel)
-      CALL ReadColR4('LGGF', Lggfsel)
-      CALL ReadColR4('GRAD', Gradsel)
-      CALL ReadColR4('GQST', Gqstsel)
-      CALL ReadColR4('GVDW', Gvdwsel)
+      CALL H5ReadData(Gid, 'E', Esel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'LGGF', Lggfsel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'GRAD', Gradsel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'GQST', Gqstsel, 'ReadHDF', File, I1)
+      CALL H5ReadData(Gid, 'GVDW', Gvdwsel, 'ReadHDF', File, I1)
       IF (IsMag) THEN
         ALLOCATE(Jlosel(Nlines), Jupsel(Nlines), Glosel(Nlines), Gupsel(Nlines), STAT=Ierr)
         IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (subset Zeeman)'
-        CALL ReadColR4('JLO', Jlosel)
-        CALL ReadColR4('JUP', Jupsel)
-        CALL ReadColR4('GLO', Glosel)
-        CALL ReadColR4('GUP', Gupsel)
+        CALL H5ReadData(Gid, 'JLO', Jlosel, 'ReadHDF', File, I1)
+        CALL H5ReadData(Gid, 'JUP', Jupsel, 'ReadHDF', File, I1)
+        CALL H5ReadData(Gid, 'GLO', Glosel, 'ReadHDF', File, I1)
+        CALL H5ReadData(Gid, 'GUP', Gupsel, 'ReadHDF', File, I1)
       END IF
 
       ! Optional isotope mass number of every line (0 = not given); present when the
@@ -913,10 +918,9 @@ MODULE IOUtils
       IF (HasIsot) THEN
         ALLOCATE(Isotsel(Nlines), STAT=Ierr)
         IF (Ierr /= 0) STOP 'ReadHDF: allocation failed (ISOT)'
-        CALL ReadColInt('ISOT', Isotsel)
+        CALL H5ReadData(Gid, 'ISOT', Isotsel, 'ReadHDF', File, I1)
       END IF
-      CALL h5sclose_f(Memspace, Ierr)
-      CALL h5gclose_f(Gid, Ierr)
+      CALL H5Close(Fid, Gid)
 
       ! Filter out higher ions not supported by EOS
       idx = PACK([(i, i=1,Nlines)], Ionsel <= Maxion)
@@ -924,6 +928,9 @@ MODULE IOUtils
       Elsel = Elsel(idx)
       Ionsel = Ionsel(idx)
       Wsel = Wsel(idx)
+
+      ! record numbers of the kept lines in the file
+      IF (PRESENT(Irec)) Irec = I1 - 1 + idx
       Esel = Esel(idx)
       Lggfsel = Lggfsel(idx)
       Gradsel = Gradsel(idx)
@@ -1091,70 +1098,8 @@ MODULE IOUtils
       IF (ALLOCATED(Gradsel)) DEALLOCATE(Gradsel)
       IF (ALLOCATED(Gqstsel)) DEALLOCATE(Gqstsel)
       IF (ALLOCATED(Gvdwsel)) DEALLOCATE(Gvdwsel)
-      CALL h5fclose_f(Fid, Ierr)
-      CALL h5eset_auto_f(1, Ierr)
-      ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
 
     END IF
-
-  CONTAINS
-
-    ! Read the [I1:I2] window of a real(4) column dataset into arr(1:Nlines)
-    SUBROUTINE ReadColR4(name, arr)
-      CHARACTER(*), INTENT(IN)  :: name
-      REAL(4),      INTENT(OUT) :: arr(:)
-      INTEGER(HID_T) :: Dc, Ds
-      INTEGER :: Er
-      CALL h5dopen_f(Gid, name, Dc, Er)
-      IF (Er /= 0) STOP 'ReadHDF: h5dopen_f(column) failed'
-      CALL h5dget_space_f(Dc, Ds, Er)
-      CALL h5sselect_hyperslab_f(Ds, H5S_SELECT_SET_F, Start, Count, Er)
-      CALL h5dread_f(Dc, H5T_NATIVE_REAL, arr, Memdims, Er, &
-                     file_space_id=Ds, mem_space_id=Memspace)
-      IF (Er /= 0) CALL ErrStop('ReadHDF: h5dread_f failed for column ' // TRIM(name) // &
-                                ' - check that the HDF5 library supports the dataset filters')
-      CALL h5sclose_f(Ds, Er)
-      CALL h5dclose_f(Dc, Er)
-    END SUBROUTINE ReadColR4
-
-    ! Read the [I1:I2] window of an integer column dataset into arr(1:Nlines)
-    SUBROUTINE ReadColInt(name, arr)
-      CHARACTER(*), INTENT(IN)  :: name
-      INTEGER,      INTENT(OUT) :: arr(:)
-      INTEGER(HID_T) :: Dc, Ds
-      INTEGER :: Er
-      CALL h5dopen_f(Gid, name, Dc, Er)
-      IF (Er /= 0) STOP 'ReadHDF: h5dopen_f(column) failed'
-      CALL h5dget_space_f(Dc, Ds, Er)
-      CALL h5sselect_hyperslab_f(Ds, H5S_SELECT_SET_F, Start, Count, Er)
-      CALL h5dread_f(Dc, H5T_NATIVE_INTEGER, arr, Memdims, Er, &
-                     file_space_id=Ds, mem_space_id=Memspace)
-      IF (Er /= 0) CALL ErrStop('ReadHDF: h5dread_f failed for column ' // TRIM(name) // &
-                                ' - check that the HDF5 library supports the dataset filters')
-      CALL h5sclose_f(Ds, Er)
-      CALL h5dclose_f(Dc, Er)
-    END SUBROUTINE ReadColInt
-
-    ! Read the [I1:I2] window of a fixed-length string column into arr(1:Nlines)
-    SUBROUTINE ReadColStr(name, arr)
-      CHARACTER(*),   INTENT(IN)  :: name
-      CHARACTER(*),   INTENT(OUT) :: arr(:)
-      INTEGER(HID_T) :: Dc, Ds, St
-      INTEGER :: Er
-      CALL h5tcopy_f(H5T_FORTRAN_S1, St, Er)
-      CALL h5tset_size_f(St, INT(LEN(arr), KIND=SIZE_T), Er)
-      CALL h5dopen_f(Gid, name, Dc, Er)
-      IF (Er /= 0) STOP 'ReadHDF: h5dopen_f(EL) failed'
-      CALL h5dget_space_f(Dc, Ds, Er)
-      CALL h5sselect_hyperslab_f(Ds, H5S_SELECT_SET_F, Start, Count, Er)
-      CALL h5dread_f(Dc, St, arr, Memdims, Er, &
-                     file_space_id=Ds, mem_space_id=Memspace)
-      IF (Er /= 0) CALL ErrStop('ReadHDF: h5dread_f failed for column ' // TRIM(name) // &
-                                ' - check that the HDF5 library supports the dataset filters')
-      CALL h5sclose_f(Ds, Er)
-      CALL h5dclose_f(Dc, Er)
-      CALL h5tclose_f(St, Er)
-    END SUBROUTINE ReadColStr
 
   END SUBROUTINE ReadHDF
 
@@ -1172,26 +1117,333 @@ MODULE IOUtils
     IF (.NOT. Exists) CALL ErrStop('IsHDF5: file not found: ' // TRIM(ADJUSTL(File)))
 
     ! Probe the HDF5 superblock signature with automatic error printing suppressed
-    IF (.NOT. H5Opened) THEN
-      CALL h5open_f(Ierr)
-      IF (Ierr /= 0) STOP 'IsHDF5: h5open_f failed'
-      H5Opened = .TRUE.
-    END IF
-    CALL h5eset_auto_f(0, Ierr)
+    CALL H5Start('IsHDF5')
     CALL h5fis_hdf5_f(TRIM(File), Status, Ierr)
     IF (Ierr /= 0) Status = .FALSE.        ! a failed probe means "not HDF5"
     CALL h5eset_auto_f(1, Ierr)
-    ! CALL h5close_f(Ierr)   ! never close the library - see note in ReadHDF
+    ! CALL h5close_f(Ierr)   ! never close the library - see note in H5Start
 
     IsHDF5 = Status
 
   END FUNCTION IsHDF5
 
+  ! Open the HDF5 library once and switch off its automatic error messages
+  SUBROUTINE H5Start(Caller)
+
+    USE hdf5
+
+    CHARACTER(*), INTENT(IN) :: Caller
+    INTEGER :: Ierr
+
+    IF (.NOT. H5Opened) THEN
+      CALL h5open_f(Ierr)
+      IF (Ierr /= 0) CALL ErrStop(Caller // ': h5open_f failed')
+      H5Opened = .TRUE.
+    END IF
+    CALL h5eset_auto_f(0, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': h5eset_auto_f failed')
+
+    ! The HDF5 library is deliberately never shut down with h5close_f. Closing
+    ! and reopening it leaves the initialisation guard of h5open_f set on some
+    ! compilers (ifort) due to a bug in HDF5 library. HDF5 frees everything
+    ! at program exit anyway.
+
+  END SUBROUTINE H5Start
+
+  ! Open an HDF5 file and one of its groups for reading
+  SUBROUTINE H5Open(File, Group, Fid, Gid, Caller)
+
+    USE hdf5
+
+    CHARACTER(*), INTENT(IN) :: File, Group, Caller
+    INTEGER(HID_T), INTENT(OUT) :: Fid, Gid
+    INTEGER :: Ierr
+
+    CALL H5Start(Caller)
+    CALL h5fopen_f(TRIM(File), H5F_ACC_RDONLY_F, Fid, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': cannot open ' // TRIM(File))
+    CALL h5gopen_f(Fid, Group, Gid, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': no group ' // Group // ' in ' // TRIM(File) // &
+                                ' (wrong file format)')
+
+  END SUBROUTINE H5Open
+
+  ! Close an HDF5 group and its file; switch automatic error messages back on
+  SUBROUTINE H5Close(Fid, Gid)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Fid, Gid
+    INTEGER :: Ierr
+
+    CALL h5gclose_f(Gid, Ierr)
+    CALL h5fclose_f(Fid, Ierr)
+    CALL h5eset_auto_f(1, Ierr)
+    ! CALL h5close_f(Ierr)   ! never close the library - see note in H5Start
+
+  END SUBROUTINE H5Close
+
+  ! Read a scalar integer attribute of an HDF5 group
+  SUBROUTINE H5AttrInt(Gid, Name, Val, Caller, File)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(OUT) :: Val
+    INTEGER(HID_T) :: Attr
+    INTEGER(HSIZE_T) :: Adims(1)
+    INTEGER :: Ierr
+
+    Adims(1) = 1
+    CALL h5aopen_f(Gid, Name, Attr, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': attribute ' // Name // ' not found in ' // TRIM(File))
+    CALL h5aread_f(Attr, H5T_NATIVE_INTEGER, Val, Adims, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': cannot read attribute ' // Name // ' in ' // TRIM(File))
+    CALL h5aclose_f(Attr, Ierr)
+
+  END SUBROUTINE H5AttrInt
+
+  ! Read a scalar real attribute of an HDF5 group
+  SUBROUTINE H5AttrR8(Gid, Name, Val, Caller, File)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    REAL(8), INTENT(OUT) :: Val
+    INTEGER(HID_T) :: Attr
+    INTEGER(HSIZE_T) :: Adims(1)
+    INTEGER :: Ierr
+
+    Adims(1) = 1
+    CALL h5aopen_f(Gid, Name, Attr, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': attribute ' // Name // ' not found in ' // TRIM(File))
+    CALL h5aread_f(Attr, H5T_NATIVE_DOUBLE, Val, Adims, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': cannot read attribute ' // Name // ' in ' // TRIM(File))
+    CALL h5aclose_f(Attr, Ierr)
+
+  END SUBROUTINE H5AttrR8
+
+  ! Read a fixed-length string attribute of an HDF5 group
+  SUBROUTINE H5AttrStr(Gid, Name, Val, Caller, File)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    CHARACTER(*), INTENT(OUT) :: Val
+    INTEGER(HID_T) :: Attr, Stype
+    INTEGER(HSIZE_T) :: Adims(1)
+    INTEGER :: Ierr, Er
+
+    Adims(1) = 1
+    Val = ''
+    CALL h5aopen_f(Gid, Name, Attr, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': attribute ' // Name // ' not found in ' // TRIM(File))
+    CALL h5tcopy_f(H5T_FORTRAN_S1, Stype, Er)
+    CALL h5tset_size_f(Stype, INT(LEN(Val), KIND=SIZE_T), Er)
+    CALL h5aread_f(Attr, Stype, Val, Adims, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': cannot read attribute ' // Name // ' in ' // TRIM(File))
+    CALL h5tclose_f(Stype, Er)
+    CALL h5aclose_f(Attr, Er)
+
+  END SUBROUTINE H5AttrStr
+
+  ! Length of a 1-D dataset of an HDF5 group
+  INTEGER FUNCTION H5DataLen(Gid, Name, Caller, File) RESULT(N)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER(HID_T) :: Dset, Fspace
+    INTEGER(HSIZE_T) :: Dims(1), Maxdims(1)
+    INTEGER :: Rank, Ierr
+
+    CALL h5dopen_f(Gid, Name, Dset, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': dataset ' // Name // ' not found in ' // TRIM(File))
+    CALL h5dget_space_f(Dset, Fspace, Ierr)
+    CALL h5sget_simple_extent_ndims_f(Fspace, Rank, Ierr)
+    IF (Rank /= 1) CALL ErrStop(Caller // ': wrong shape of dataset ' // Name // ' in ' // TRIM(File))
+    CALL h5sget_simple_extent_dims_f(Fspace, Dims, Maxdims, Ierr)
+    N = INT(Dims(1))
+    CALL h5sclose_f(Fspace, Ierr)
+    CALL h5dclose_f(Dset, Ierr)
+
+  END FUNCTION H5DataLen
+
+  ! Open a dataset of an HDF5 group, check its shape Shp and select the elements to read:
+  ! all of them, or Shp(1) elements from element First on in a 1-D dataset
+  SUBROUTINE H5Select(Gid, Name, Shp, Caller, File, Dset, Fspace, Mspace, First)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(IN) :: Shp(:)
+    INTEGER, INTENT(IN), OPTIONAL :: First
+    INTEGER(HID_T), INTENT(OUT) :: Dset, Fspace, Mspace
+    INTEGER(HSIZE_T) :: Dims(SIZE(Shp)), Maxdims(SIZE(Shp)), Start(1), Count(1)
+    INTEGER :: Rank, Ierr
+
+    ! dataset and its shape in the file
+    CALL h5dopen_f(Gid, Name, Dset, Ierr)
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': dataset ' // Name // ' not found in ' // TRIM(File))
+    CALL h5dget_space_f(Dset, Fspace, Ierr)
+    CALL h5sget_simple_extent_ndims_f(Fspace, Rank, Ierr)
+    IF (Rank /= SIZE(Shp)) &
+      CALL ErrStop(Caller // ': wrong shape of dataset ' // Name // ' in ' // TRIM(File))
+    CALL h5sget_simple_extent_dims_f(Fspace, Dims, Maxdims, Ierr)
+
+    ! window of a 1-D dataset or the whole dataset
+    IF (PRESENT(First)) THEN
+      IF (First < 1 .OR. First - 1 + Shp(1) > Dims(1)) &
+        CALL ErrStop(Caller // ': wrong size of dataset ' // Name // ' in ' // TRIM(File))
+      Start(1) = First - 1
+      Count(1) = Shp(1)
+      CALL h5sselect_hyperslab_f(Fspace, H5S_SELECT_SET_F, Start, Count, Ierr)
+    ELSE IF (ANY(Dims /= Shp)) THEN
+      CALL ErrStop(Caller // ': wrong size of dataset ' // Name // ' in ' // TRIM(File))
+    END IF
+
+    ! memory dataspace of the receiving array
+    Dims = Shp
+    CALL h5screate_simple_f(SIZE(Shp), Dims, Mspace, Ierr)
+
+  END SUBROUTINE H5Select
+
+  ! Check the read of a dataset and close it with its dataspaces
+  SUBROUTINE H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Dset, Fspace, Mspace
+    INTEGER, INTENT(IN) :: Ierr
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER :: Er
+
+    IF (Ierr /= 0) CALL ErrStop(Caller // ': cannot read dataset ' // Name // ' in ' // TRIM(File) // &
+                                ' - check that the HDF5 library supports the dataset filters')
+    CALL h5sclose_f(Mspace, Er)
+    CALL h5sclose_f(Fspace, Er)
+    CALL h5dclose_f(Dset, Er)
+
+  END SUBROUTINE H5Done
+
+  ! Read an integer 1-D dataset of an HDF5 group: all of it, or SIZE(Arr) elements from First on
+  SUBROUTINE H5DataInt(Gid, Name, Arr, Caller, File, First)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(IN), OPTIONAL :: First
+    INTEGER, INTENT(OUT) :: Arr(:)
+    INTEGER(HID_T) :: Dset, Fspace, Mspace
+    INTEGER(HSIZE_T) :: Dims(1)
+    INTEGER :: Ierr
+
+    Dims = SHAPE(Arr)
+    CALL H5Select(Gid, Name, SHAPE(Arr), Caller, File, Dset, Fspace, Mspace, First)
+    CALL h5dread_f(Dset, H5T_NATIVE_INTEGER, Arr, Dims, Ierr, &
+                   file_space_id=Fspace, mem_space_id=Mspace)
+    CALL H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+  END SUBROUTINE H5DataInt
+
+  ! Read a real(4) 1-D dataset of an HDF5 group: all of it, or SIZE(Arr) elements from First on
+  SUBROUTINE H5DataR4(Gid, Name, Arr, Caller, File, First)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(IN), OPTIONAL :: First
+    REAL(4), INTENT(OUT) :: Arr(:)
+    INTEGER(HID_T) :: Dset, Fspace, Mspace
+    INTEGER(HSIZE_T) :: Dims(1)
+    INTEGER :: Ierr
+
+    Dims = SHAPE(Arr)
+    CALL H5Select(Gid, Name, SHAPE(Arr), Caller, File, Dset, Fspace, Mspace, First)
+    CALL h5dread_f(Dset, H5T_NATIVE_REAL, Arr, Dims, Ierr, &
+                   file_space_id=Fspace, mem_space_id=Mspace)
+    CALL H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+  END SUBROUTINE H5DataR4
+
+  ! Read a real(8) 1-D dataset of an HDF5 group: all of it, or SIZE(Arr) elements from First on
+  SUBROUTINE H5DataR8(Gid, Name, Arr, Caller, File, First)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(IN), OPTIONAL :: First
+    REAL(8), INTENT(OUT) :: Arr(:)
+    INTEGER(HID_T) :: Dset, Fspace, Mspace
+    INTEGER(HSIZE_T) :: Dims(1)
+    INTEGER :: Ierr
+
+    Dims = SHAPE(Arr)
+    CALL H5Select(Gid, Name, SHAPE(Arr), Caller, File, Dset, Fspace, Mspace, First)
+    CALL h5dread_f(Dset, H5T_NATIVE_DOUBLE, Arr, Dims, Ierr, &
+                   file_space_id=Fspace, mem_space_id=Mspace)
+    CALL H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+  END SUBROUTINE H5DataR8
+
+  ! Read a fixed-length string 1-D dataset of an HDF5 group: all of it, or SIZE(Arr)
+  ! elements from First on
+  SUBROUTINE H5DataStr(Gid, Name, Arr, Caller, File, First)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    INTEGER, INTENT(IN), OPTIONAL :: First
+    CHARACTER(*), INTENT(OUT) :: Arr(:)
+    INTEGER(HID_T) :: Dset, Fspace, Mspace, Stype
+    INTEGER(HSIZE_T) :: Dims(1)
+    INTEGER :: Ierr, Er
+
+    Dims = SHAPE(Arr)
+    CALL h5tcopy_f(H5T_FORTRAN_S1, Stype, Er)
+    CALL h5tset_size_f(Stype, INT(LEN(Arr), KIND=SIZE_T), Er)
+    CALL H5Select(Gid, Name, SHAPE(Arr), Caller, File, Dset, Fspace, Mspace, First)
+    CALL h5dread_f(Dset, Stype, Arr, Dims, Ierr, &
+                   file_space_id=Fspace, mem_space_id=Mspace)
+    CALL h5tclose_f(Stype, Er)
+    CALL H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+  END SUBROUTINE H5DataStr
+
+  ! Read a real(4) 2-D dataset of an HDF5 group
+  SUBROUTINE H5DataR4M(Gid, Name, Arr, Caller, File)
+
+    USE hdf5
+
+    INTEGER(HID_T), INTENT(IN) :: Gid
+    CHARACTER(*), INTENT(IN) :: Name, Caller, File
+    REAL(4), INTENT(OUT) :: Arr(:,:)
+    INTEGER(HID_T) :: Dset, Fspace, Mspace
+    INTEGER(HSIZE_T) :: Dims(2)
+    INTEGER :: Ierr
+
+    Dims = SHAPE(Arr)
+    CALL H5Select(Gid, Name, SHAPE(Arr), Caller, File, Dset, Fspace, Mspace)
+    CALL h5dread_f(Dset, H5T_NATIVE_REAL, Arr, Dims, Ierr, &
+                   file_space_id=Fspace, mem_space_id=Mspace)
+    CALL H5Done(Dset, Fspace, Mspace, Ierr, Name, Caller, File)
+
+  END SUBROUTINE H5DataR4M
+
   ! Read an ASCII (.z) magnetic line list (Synmast-style format) and pack it into
   ! the LinesZ array, or - when optional arguments are supplied - return the unique
   ! species inventory like ReadHDF (atomic branch). The file may hold atomic and/or
   ! molecular lines, each optionally followed by an explicit Zeeman pattern.
-  SUBROUTINE ReadAscMag(File, Natom, Eluniq, Iouniq, Idxmap)
+  SUBROUTINE ReadAscMag(File, Natom, Eluniq, Iouniq, Idxmap, Irec, Nrec)
 
     USE LineData
 
@@ -1200,6 +1452,8 @@ MODULE IOUtils
     INTEGER, INTENT(OUT), OPTIONAL :: Natom
     CHARACTER*(*), POINTER, OPTIONAL :: Eluniq(:)
     INTEGER, POINTER, OPTIONAL :: Iouniq(:), Idxmap(:)
+    INTEGER, INTENT(OUT), OPTIONAL :: Nrec
+    INTEGER, ALLOCATABLE, INTENT(OUT), OPTIONAL :: Irec(:)
     INTEGER, PARAMETER :: NCmax = 5000
     INTEGER, PARAMETER :: Elen = 8
 
@@ -1215,7 +1469,7 @@ MODULE IOUtils
     REAL(4) :: bufSpl(NCmax), bufStr(NCmax)
 
     ! Selection / inventory buffers
-    INTEGER, ALLOCATABLE :: idx(:), Ionsel(:)
+    INTEGER, ALLOCATABLE :: idx(:), Ionsel(:), RecZ(:)
     REAL(8), ALLOCATABLE :: Wsel(:)
     CHARACTER(Elen), ALLOCATABLE :: Elsel(:)
     INTEGER, POINTER :: Uidx(:), IdxmapL(:)
@@ -1241,6 +1495,7 @@ MODULE IOUtils
     READ(Line, *, IOSTAT=Ios) Wd1, Wd2, Nall
     IF (Ios /= 0 .OR. Nall <= 0) &
       CALL ErrStop('ReadAscMag: cannot read line count from header of ' // TRIM(ADJUSTL(File)))
+    IF (PRESENT(Nrec)) Nrec = Nall
 
     ! Determine units for excitation energy: eV (stored as read) or cm^-1 (converted to eV for every line).
     ! The same two header lines identify a VALD long-format file (E_low and J of both levels)
@@ -1278,6 +1533,7 @@ MODULE IOUtils
     IF (FullMode) THEN
       ALLOCATE(LinesZ(Nall), STAT=Ios)
       IF (Ios /= 0) CALL ErrStop('ReadAscMag: out of memory allocating magnetic line list')
+      IF (PRESENT(Irec)) ALLOCATE(RecZ(Nall))
     ELSE
       ALLOCATE(Elsel(Nall), Ionsel(Nall), Wsel(Nall), STAT=Ios)
       IF (Ios /= 0) CALL ErrStop('ReadAscMag: out of memory allocating inventory buffers')
@@ -1317,6 +1573,7 @@ MODULE IOUtils
         NskipH = NskipH + 1
       ELSE
         m = m + 1
+        IF (ALLOCATED(RecZ)) RecZ(m) = k
       END IF
 
       ! Zeeman pattern. A Lande factor < -10 signals an explicit pi/sigma block,
@@ -1502,6 +1759,9 @@ MODULE IOUtils
         RETURN
       END IF
       IF (Nlines < Nall) LinesZ = LinesZ(idx)
+
+      ! record numbers of the kept lines in the file
+      IF (PRESENT(Irec)) Irec = RecZ(idx)
       RETURN
     END IF
 
@@ -1569,6 +1829,241 @@ MODULE IOUtils
     DEALLOCATE(Elsel, Ionsel, Wsel)
 
   END SUBROUTINE ReadAscMag
+
+  ! Read the NLTE departure coefficients of line list ifile, interpolate them to the
+  ! abundances of the synthesis and assign them to the lines of this list
+  SUBROUTINE ReadNLTE(ifile, Irec, Nrec, Wvac)
+
+    USE LineData
+    USE SpecData
+    USE hdf5
+
+    INTEGER, INTENT(IN) :: ifile, Nrec
+    INTEGER, INTENT(IN) :: Irec(:)
+    LOGICAL, INTENT(IN) :: Wvac
+
+    INTEGER(HID_T) :: Fid, Gid
+    INTEGER(8) :: Lsize
+    INTEGER :: Ierr, Nline, Nlev, Nrow, Ndep, Nel, Lnl, Ioff, i, k, l, e, a, iz, Na, i0, IonL, Nmatch
+    REAL(8) :: Afe, Fsize, Ax, S, Wl
+    LOGICAL :: Outside, Found
+    CHARACTER(1024) :: Str, Msg
+    CHARACTER(8) :: ElL
+    INTEGER, ALLOCATABLE :: LineN(:), Ielem(:), Irow(:), IonLev(:), Nabu(:), Iabu(:)
+    REAL(8), ALLOCATABLE :: WlN(:), AbundMod(:), AbuNode(:), TempN(:), RhoxN(:), Wt(:)
+    REAL(4), ALLOCATABLE :: Bdep(:,:)
+    CHARACTER(2), ALLOCATABLE :: ElLev(:), ElemN(:)
+
+    ! Wait for a departure coefficient file that does not exist yet
+    IF (NlteWait > 0) THEN
+      IF (Verbose >= 1) CALL ProgressShow('Waiting for NLTE file :: ')
+      CALL WaitFile(NlteFiles(ifile), NlteWait, Found)
+      CALL ProgressClear
+      IF (.NOT. Found) CALL ErrStop('ReadNLTE: ' // TRIM(NlteFiles(ifile)) // ' did not appear within ' // &
+                                    Sec2time(REAL(NlteWait, 4)))
+      IF (.NOT. IsHDF5(NlteFiles(ifile))) CALL ErrStop('ReadNLTE: NLTE departure coefficient file ' // &
+                                                       'is not HDF5: ' // TRIM(NlteFiles(ifile)))
+    END IF
+
+    ! Open the HDF5 file and the /NLTE group
+    CALL H5Open(NlteFiles(ifile), '/NLTE', Fid, Gid, 'ReadNLTE')
+
+    ! Format version
+    CALL H5ReadAttr(Gid, 'FORMAT_VERSION', Str, 'ReadNLTE', NlteFiles(ifile))
+    IF (TRIM(Str) /= 'nlte-1.0') &
+      CALL ErrStop('ReadNLTE: unsupported format ' // TRIM(Str) // ' of ' // TRIM(NlteFiles(ifile)))
+
+    ! Array sizes
+    CALL H5ReadAttr(Gid, 'NLINE', Nline, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadAttr(Gid, 'NLEV', Nlev, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadAttr(Gid, 'NROW', Nrow, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadAttr(Gid, 'NDEP', Ndep, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadAttr(Gid, 'NELEM', Nel, 'ReadNLTE', NlteFiles(ifile))
+
+    ! Line list the coefficients refer to: number of records and file size
+    CALL H5ReadAttr(Gid, 'LINELIST_NL', Lnl, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadAttr(Gid, 'LINELIST_SIZE', Fsize, 'ReadNLTE', NlteFiles(ifile))
+    INQUIRE(FILE=TRIM(LineListFiles(ifile)), SIZE=Lsize)
+    IF (Lnl /= Nrec .OR. NINT(Fsize, 8) /= Lsize) &
+      CALL ErrStop('ReadNLTE: ' // TRIM(NlteFiles(ifile)) // ' was not computed for line list ' // &
+                   TRIM(LineListFiles(ifile)))
+    CALL H5ReadAttr(Gid, 'LINELIST', Str, 'ReadNLTE', NlteFiles(ifile))
+    IF (TRIM(Str) /= TRIM(Path2File(LineListFiles(ifile)))) &
+      WRITE(*, '(A)') NEW_LINE('A') // ' Warning: ' // TRIM(NlteFiles(ifile)) // ' refers to line list ' // &
+        TRIM(Str) // ' of the same size as ' // TRIM(LineListFiles(ifile))
+
+    ! Model layers: equal number or one more layer (first model layer dropped)
+    Ioff = Ndep - Ntau
+    IF (Ioff /= 0 .AND. Ioff /= 1) &
+      CALL ErrStop('ReadNLTE: number of layers in ' // TRIM(NlteFiles(ifile)) // &
+                   ' does not match the model atmosphere')
+    ALLOCATE(TempN(Ndep), RhoxN(Ndep))
+    CALL H5ReadData(Gid, 'TEMP', TempN, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'RHOX', RhoxN, 'ReadNLTE', NlteFiles(ifile))
+    IF (MAXVAL(ABS(TempN(Ioff+1:Ndep) - Atmos%T) / Atmos%T) > 1d-4) &
+      CALL ErrStop('ReadNLTE: temperatures in ' // TRIM(NlteFiles(ifile)) // &
+                   ' do not match the model atmosphere')
+    IF (.NOT. Hydrostat .AND. MAXVAL(ABS(RhoxN(Ioff+1:Ndep) - Atmos%Rhox) / Atmos%Rhox) > 1d-4) &
+      CALL ErrStop('ReadNLTE: column masses in ' // TRIM(NlteFiles(ifile)) // &
+                   ' do not match the model atmosphere')
+
+    ! Fe abundance of the model header
+    CALL H5ReadAttr(Gid, 'AFE_MODEL', Afe, 'ReadNLTE', NlteFiles(ifile))
+    IF (ALL(AbundModel(26,:) == AbundModel(26,1))) THEN
+      IF (ABS(LOG10(AbundModel(26,1)) - Afe) > 0.01d0) &
+        WRITE(*, '(A)') NEW_LINE('A') // ' Warning: Fe abundance in ' // TRIM(NlteFiles(ifile)) // &
+          ' differs from the model atmosphere header'
+    END IF
+
+    ! Lines
+    ALLOCATE(LineN(Nline), WlN(Nline), NlteLlo(Nline), NlteLup(Nline))
+    CALL H5ReadData(Gid, 'LINE', LineN, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'W', WlN, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'LLO', NlteLlo, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'LUP', NlteLup, 'ReadNLTE', NlteFiles(ifile))
+
+    ! Levels
+    ALLOCATE(Ielem(Nlev), Irow(Nlev), IonLev(Nlev), ElLev(Nlev))
+    CALL H5ReadData(Gid, 'IELEM', Ielem, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'IROW', Irow, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'ION', IonLev, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'EL', ElLev, 'ReadNLTE', NlteFiles(ifile))
+
+    ! Elements and abundance nodes
+    ALLOCATE(Nabu(Nel), Iabu(Nel), AbundMod(Nel), ElemN(Nel))
+    CALL H5ReadData(Gid, 'NABU', Nabu, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'IABU', Iabu, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'ABUND_MODEL', AbundMod, 'ReadNLTE', NlteFiles(ifile))
+    CALL H5ReadData(Gid, 'ELEMENT', ElemN, 'ReadNLTE', NlteFiles(ifile))
+    IF (ANY(Nabu < 1) .OR. ANY(Iabu < 1) .OR. ANY(Iabu + Nabu - 1 > SUM(Nabu))) &
+      CALL ErrStop('ReadNLTE: inconsistent abundance node indices in ' // TRIM(NlteFiles(ifile)))
+    ALLOCATE(AbuNode(SUM(Nabu)))
+    CALL H5ReadData(Gid, 'ABU', AbuNode, 'ReadNLTE', NlteFiles(ifile))
+
+    ! Departure coefficients, B(layer, row)
+    ALLOCATE(Bdep(Ndep, Nrow))
+    CALL H5ReadData(Gid, 'B', Bdep, 'ReadNLTE', NlteFiles(ifile))
+
+    ! Close the file
+    CALL H5Close(Fid, Gid)
+
+    ! Consistency of the indices
+    IF (ANY(LineN(2:Nline) <= LineN(1:Nline-1)) .OR. &
+        ANY(NlteLlo < 1) .OR. ANY(NlteLlo > Nlev) .OR. ANY(NlteLup < 1) .OR. ANY(NlteLup > Nlev) .OR. &
+        ANY(Ielem < 1) .OR. ANY(Ielem > Nel)) &
+      CALL ErrStop('ReadNLTE: inconsistent line or level indices in ' // TRIM(NlteFiles(ifile)))
+    IF (ANY(Irow < 1) .OR. ANY(Irow + Nabu(Ielem) - 1 > Nrow)) &
+      CALL ErrStop('ReadNLTE: inconsistent row indices in ' // TRIM(NlteFiles(ifile)))
+    IF (MINVAL(Bdep(Ioff+1:Ndep,:)) <= 0.0) &
+      CALL ErrStop('ReadNLTE: non-positive departure coefficients in ' // TRIM(NlteFiles(ifile)))
+    DO e = 1, Nel
+      i0 = Iabu(e)
+      IF (ANY(AbuNode(i0+1:i0+Nabu(e)-1) <= AbuNode(i0:i0+Nabu(e)-2))) &
+        CALL ErrStop('ReadNLTE: abundance nodes not ascending in ' // TRIM(NlteFiles(ifile)))
+    END DO
+
+    ! Departure coefficients of all levels at the abundances of the synthesis
+    ALLOCATE(NlteB(Ntau, Nlev))
+    DO e = 1, Nel
+      Na = Nabu(e)
+      i0 = Iabu(e)
+      IF (ALLOCATED(Wt)) DEALLOCATE(Wt)
+      ALLOCATE(Wt(Na))
+
+      ! interpolation weights of the abundance nodes; none for a single node
+      IF (Na == 1) THEN
+        Wt = 1d0
+      ELSE
+        iz = FINDLOC(Elemen, ElemN(e), 1)
+        IF (iz == 0) CALL ErrStop('ReadNLTE: unknown element ' // TRIM(ElemN(e)) // ' in ' // &
+                                  TRIM(NlteFiles(ifile)))
+
+        ! abundance of the synthesis; header value for layer abundances
+        IF (ALL(Abund(iz,:) == Abund(iz,1))) THEN
+          Ax = LOG10(Abund(iz,1))
+        ELSE
+          Ax = AbundMod(e)
+        END IF
+        CALL SplineWeights(AbuNode(i0:i0+Na-1), Ax, Wt, Outside)
+        IF (Outside) THEN
+          WRITE(Msg, '(A, F0.2, A, F0.2, A, F0.2, A)') ' Warning: A(' // TRIM(ElemN(e)) // ') = ', Ax, &
+            ' outside the NLTE abundance nodes ', AbuNode(i0), ' to ', AbuNode(i0+Na-1), '; end node used'
+          WRITE(*, '(A)') NEW_LINE('A') // TRIM(Msg)
+        END IF
+      END IF
+
+      ! log b interpolated in abundance for every level of this element
+      DO l = 1, Nlev
+        IF (Ielem(l) /= e) CYCLE
+        DO k = 1, Ntau
+          S = 0d0
+          DO a = 1, Na
+            S = S + Wt(a) * LOG10(REAL(Bdep(Ioff+k, Irow(l)+a-1), 8))
+          END DO
+          NlteB(k, l) = 10d0**S
+        END DO
+      END DO
+    END DO
+
+    ! Match the lines in memory to the lines of the file by record number
+    ALLOCATE(LinNlte(Nlines))
+    LinNlte = 0
+    Nmatch = 0
+    k = 1
+    DO i = 1, Nlines
+      IF (Nline == 0) EXIT
+      DO WHILE (k < Nline)
+        IF (LineN(k) >= Irec(i)) EXIT
+        k = k + 1
+      END DO
+      IF (LineN(k) /= Irec(i)) CYCLE
+
+      ! wavelength and species of the line must agree with the file
+      Wl = WlN(k)
+      IF (Wvac) Wl = Vac2Air(Wl)
+      SELECT TYPE (ThisLine => Lines(i))
+        TYPE IS (LineTypeAtm)
+          ElL = ThisLine%El
+          IonL = ThisLine%Ion
+        TYPE IS (LineTypeMag)
+          ElL = ThisLine%El
+          IonL = ThisLine%Ion
+        CLASS DEFAULT
+          ElL = ''
+          IonL = 0
+      END SELECT
+      IF (ABS(Wl - Lines(i)%Wl) > 1d-3 .OR. &
+          TRIM(ADJUSTL(ElL)) /= TRIM(ElLev(NlteLlo(k))) .OR. IonL /= IonLev(NlteLlo(k)) .OR. &
+          TRIM(ADJUSTL(ElL)) /= TRIM(ElLev(NlteLup(k))) .OR. IonL /= IonLev(NlteLup(k))) THEN
+        WRITE(Msg, '(A, I0, A)') 'ReadNLTE: line #', Irec(i), ' of ' // TRIM(LineListFiles(ifile)) // &
+          ' does not match its entry in ' // TRIM(NlteFiles(ifile))
+        CALL ErrStop(Msg)
+      END IF
+      LinNlte(i) = k
+      Nmatch = Nmatch + 1
+    END DO
+
+    ! Lines with departure coefficients in this list; excess emissivity accumulator
+    NlteList = (Nmatch > 0)
+    IF (NlteList) THEN
+      IF (Magnetic .AND. LineListType(ifile) == 2) THEN
+        IF (.NOT. ALLOCATED(MagNlteExc)) THEN
+          ALLOCATE(MagNlteExc(3, Ntau, Nwl), STAT=Ierr)
+          IF (Ierr /= 0) CALL ErrStop('ReadNLTE: out of memory allocating the NLTE emissivity array')
+          MagNlteExc = 0d0
+        END IF
+      ELSE
+        IF (.NOT. ALLOCATED(NlteExc)) THEN
+          ALLOCATE(NlteExc(Ntau, Nwl), STAT=Ierr)
+          IF (Ierr /= 0) CALL ErrStop('ReadNLTE: out of memory allocating the NLTE emissivity array')
+          NlteExc = 0d0
+        END IF
+      END IF
+    ELSE
+      DEALLOCATE(LinNlte, NlteLlo, NlteLup, NlteB)
+    END IF
+
+  END SUBROUTINE ReadNLTE
 
   ! Parses a model header string to extract Teff, logg, model type, and WL standard.
   SUBROUTINE ReadHeader(Line, Teff, Logg, Motype, Wlstd)
@@ -1722,10 +2217,10 @@ MODULE IOUtils
         CALL ErrStop('ReadModel: negative layer radius in a spherical model')
     END IF
 
-    ! Check temperature gradient at the top and drop the first layer if bad
+    ! Drop the first layer if its temperature step is out of proportion and above 5% of T
     grd1 = (Atmos(2)%T - Atmos(1)%T) / (Atmos(2)%Rhox - Atmos(1)%Rhox)
     grd2 = (Atmos(3)%T - Atmos(2)%T) / (Atmos(3)%Rhox - Atmos(2)%Rhox)
-    IF (ABS(grd1) > 5.0 * ABS(grd2)) THEN
+    IF (ABS(grd1) > 5d0 * ABS(grd2) .AND. ABS(Atmos(2)%T - Atmos(1)%T) > 0.05d0 * Atmos(2)%T) THEN
       WRITE(*,*) 'First model atmosphere layer will be ignored'
       Atmos = Atmos(2:Ntau)
       Abund = Abund(:,2:Ntau)
@@ -1764,6 +2259,9 @@ MODULE IOUtils
       WRITE(Outfile) Nwl, Ntau
       WRITE(Outfile) Wave + Wfirst, LineOpac
       WRITE(Outfile) Atmos%Rhox, Atmos%T, Atmos%Xne, Atmos%Xna, Atmos%Rho
+
+      ! NLTE excess line emissivity
+      IF (ALLOCATED(NlteExc)) WRITE(Outfile) NlteExc
       CLOSE(Outfile)
 
       ! report output file
@@ -1881,7 +2379,8 @@ MODULE IOUtils
     USE SpecData
 
     INTEGER :: Ios, Ierr, NwlF, NtauF
-    REAL(8), ALLOCATABLE :: WaveF(:)
+    INTEGER(8) :: Fsize, Nbyte
+    REAL(8), ALLOCATABLE :: WaveF(:), AtmosF(:)
     REAL(8) :: MaxDev
     CHARACTER(256) :: Msg
     REAL(8), PARAMETER :: WaveTol = 1d-6
@@ -1920,9 +2419,26 @@ MODULE IOUtils
     READ(Inpfile, IOSTAT=Ios) LineOpac
     IF (Ios /= 0) CALL ErrStop('ReadOpac: cannot read opacity data from ' // TRIM(OpacFile), Inpfile)
 
+    ! NLTE excess line emissivity after the model atmosphere block, if present
+    INQUIRE(UNIT=Inpfile, SIZE=Fsize)
+    Nbyte = 8 + 8 * (INT(Nwl, 8) + 2 * INT(Ntau, 8) * INT(Nwl, 8) + 5 * INT(Ntau, 8))
+    IF (Fsize == Nbyte) THEN
+      ALLOCATE(AtmosF(5*Ntau), NlteExc(Ntau,Nwl), STAT=Ierr)
+      IF (Ierr /= 0) CALL ErrStop('ReadOpac: out of memory allocating the NLTE emissivity array', Inpfile)
+      READ(Inpfile, IOSTAT=Ios) AtmosF, NlteExc
+      IF (Ios /= 0) CALL ErrStop('ReadOpac: cannot read NLTE emissivity from ' // TRIM(OpacFile), Inpfile)
+      DEALLOCATE(AtmosF)
+    END IF
+
     CLOSE(Inpfile)
 
-    IF (Verbose >= 1) WRITE(*, '(A)') ' Added line opacity from: ' // TRIM(OpacFile)
+    IF (Verbose >= 1) THEN
+      IF (ALLOCATED(NlteExc)) THEN
+        WRITE(*, '(A)') ' Added line opacity and NLTE emissivity from: ' // TRIM(OpacFile)
+      ELSE
+        WRITE(*, '(A)') ' Added line opacity from: ' // TRIM(OpacFile)
+      END IF
+    END IF
 
   END SUBROUTINE ReadOpac
 

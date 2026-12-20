@@ -1,6 +1,8 @@
 # FastSpec input parameter file
 
-A full synthesis run (`fastspec input.dat`) is controlled by a plain-text parameter file.
+FastSpec documentation: [README](README.md) · [Input keywords](README_INPUT.md) · [HDF5 formats](README_HDF5.md) · [Changelog](CHANGELOG.md)
+
+A full synthesis run is controlled by a plain-text parameter file.
 This page lists all keywords this file can contain.
 It extends Table B.1 of [Kochukhov (2026)](https://doi.org/10.1051/0004-6361/202662504) and follows the current version of the code; where the two differ, this page is the reference.
 Ready-to-run parameter files are in the `examples/` directory.
@@ -21,7 +23,7 @@ Ready-to-run parameter files are in the `examples/` directory.
 | **Mandatory** | | |
 | `WAVE` | Start and end wavelength, step, and mode (0: constant in wavelength, 1: constant in velocity) | -- |
 | `SAVE` | Five flags selecting the outputs: line-strength list, line opacity, continuum opacity, intensity, flux | -- |
-| `LINES` | Block of line-list entries, one per line: species code and file name | -- |
+| `LINES` | Block of line-list entries, one per line: species code, file name and, for atomic lists, an optional NLTE departure-coefficient file | -- |
 | `MODEL` | Model-atmosphere file name (`.krz`) | -- |
 | **Optional** | | |
 | `VMIC` | Microturbulent velocity (km/s) | 0.0 |
@@ -43,6 +45,9 @@ Ready-to-run parameter files are in the `examples/` directory.
 | `VWMOL` | Van der Waals broadening constant for all molecular lines | 0.0 |
 | `HPROF` | Hydrogen line profiles: original HLINOP (0), corrected HLINOP (1), Lemke tables (2), Stehl&eacute; & Hutcheon tables (3) | 2 |
 | `HYDROSTAT` | Re-solve the hydrostatic structure when the abundances differ from those of the model (0/1) | 0 |
+| `TOPBOUNDARY` | Optical-thickness factor of an isothermal slab above the top model layer; 0 omits the slab | 0 |
+| `SCATTERING` | Coherent continuum scattering in the source function (0/1) | 0 |
+| `NLTEWAIT` | Maximum time (s) to wait for an NLTE departure-coefficient file that does not exist yet; 0 stops the run if the file is missing | 0 |
 
 ## Details
 
@@ -64,7 +69,7 @@ Exactly five flags are required:
 | Flag | Output file | Values |
 |---|---|---|
 | f1 | `fs_linst.bin`, central line depths of the retained lines | 0: off; 1: output for atomic and magnetic line lists; 2: in addition, output for single-species molecular lists |
-| f2 | `fs_lineop.bin`, line opacity (not saved with polarised radiative transfer) | 0/1 |
+| f2 | `fs_lineop.bin`, line opacity (not saved with polarised radiative transfer), followed by the NLTE excess line emissivity if NLTE departure coefficients are used | 0/1 |
 | f3 | `fs_contop.bin`, continuum opacity | 0/1 |
 | f4 | `fs_spec.bin`, intensity spectra at the &mu; angles (Stokes IQUV in the magnetic case) | 0/1 |
 | f5 | `fs_flux.bin`, disk-integrated (and convolved) flux | 0/1 |
@@ -77,16 +82,18 @@ The default prefix `fs` can be modified with the keyword `PREFIX` in the input f
 
     lines =
     -1            path/to/VALD_H1.h5
-    -1            path/to/VALD_atoms.h5
+    -1            path/to/VALD_atoms.h5   path/to/bnlte.h5
     -0.5          path/to/151Eu.lin
     0126.001056   path/to/56Fe1H.h5
     0.0909        path/to/13C16O.h5
 
-Each entry is a species code followed by the file name. File paths are relative to the directory in which FastSpec is run.
+Each entry is a species code followed by the file name. File paths are relative to the directory in which FastSpec is run. A path containing blanks must be enclosed in quotes.
+The HDF5 formats of the line lists and of the NLTE departure coefficients are described in [README_HDF5.md](README_HDF5.md).
 
 - A code starting with `-` (e.g. `-1`) marks a multi-species atomic list: HDF5 from `vald2hdf.py`, or its magnetic `.zh5` variant (written with `vald2hdf.py --zeeman`). A file that is not HDF5 is read as an ASCII list, either in the `.z` format produced by `vald2z.py` or in the short format of a VALD "Extract Stellar" request. Both ASCII formats may also contain molecular lines.
 - An atomic HDF5 list may carry an `ISOT` column with the isotope mass number of each line, written by `vald2hdf.py` for VALD lists whose gf values are not scaled by the solar isotopic fractions. The gf value of every line with a given isotope is then multiplied by the proto-solar fraction of that isotope given by [Lodders et al. (2025)](https://ui.adsabs.harvard.edu/abs/2025SSRv..221...23L).
 - A number after the `-` is a factor 0 &le; *s* &le; 1 by which all gf values of the list are multiplied (e.g. `-0.5`). A code `-` or `-1` leaves them unchanged. This factor can be also used for isotopic scaling, provided that the lines of each isotope are in a separate list and their gf values do not already include the isotopic fraction.
+- An atomic list (code starting with `-`) may be followed by an [HDF5 file of NLTE departure coefficients](README_HDF5.md). The run stops if the file is missing (unless `NLTEWAIT` is set) or does not belong to the line list or to the model atmosphere. Molecular lists do not accept an NLTE file.
 - A list containing only hydrogen lines is required by the hydrogen opacity routines. It must be the first entry and does not accept a gf factor other than 1.
 - Any other code marks a single-species molecular HDF5 list produced by `mol2hdf.py`. The code sets the isotopic factor by which all gf values of the list are multiplied:
 
@@ -97,6 +104,12 @@ Each entry is a species code followed by the file name. File paths are relative 
 | Decimal number with one digit before the point (e.g. `0.0909`) | This number, 0 &le; *s* &le; 1. A zero factor is written `0.0`, since `0` selects the species code stored in the file |
 
 The default isotopic fractions are those of [Lodders et al. (2025)](https://ui.adsabs.harvard.edu/abs/2025SSRv..221...23L); `ISOTOPE` changes them. A species code naming an isotope absent from this table stops the run.
+
+### `NLTEWAIT`
+
+With `NLTEWAIT=`*t* > 0 an NLTE departure-coefficient file named in `LINES` need not exist when FastSpec starts, so that another program can compute it while FastSpec runs.
+FastSpec looks for the file when it reaches its line list and waits up to *t* seconds for it to appear. The run stops if it does not.
+FastSpec reads the file as soon as a file of that name exists, so the file must be written under another name and then renamed. A file of that name left from an earlier run is read as it is.
 
 ### `MODEL`
 
@@ -174,7 +187,7 @@ Each entry gives the mass number and element symbol of an isotope and its atom f
 
 ### `OPACITY`
 
-A line-opacity file (`fs_lineop.bin`) from an earlier run on the same wavelength grid and model depth points. Its opacity is added to the line opacity computed in this run.
+A line-opacity file (`fs_lineop.bin`) from an earlier run on the same wavelength grid and model depth points. Its opacity is added to the line opacity computed in this run, together with the NLTE excess line emissivity if the file contains it.
 
 ### `LIMITRAM`, `EPSOPAC`, `VWFUDGE`
 
@@ -211,3 +224,21 @@ Each layer keeps its temperature and its continuum optical depth at the standard
 The column mass of each layer is found such that the optical depth computed with the new abundances reproduces that of the model with its own abundances, and the equation of state is solved at the resulting gas pressures. Depth-dependent abundances stay with their layers.
 The adjusted structure is used throughout the synthesis and is the one written to the opacity output files.
 Without an abundance change the keyword has no effect. Only plane-parallel models on a column-mass scale (`MODEL TYPE= 0`) are supported.
+
+### `TOPBOUNDARY`
+
+The model atmosphere starts at the column mass *m*<sub>1</sub> of its top layer (the standard optical depth for `MODEL TYPE= 1`).
+By default the optical depth is zero at this layer and the material above it is ignored.
+With `TOPBOUNDARY=`*f* > 0 this material, the column mass *m*<sub>1</sub> between the surface (*m* = 0) and the top layer, is treated as a finite isothermal slab with the temperature and source function of the top layer.
+Along a ray with direction cosine &mu; the slab has the optical thickness *f* &kappa;<sub>1</sub>*m*<sub>1</sub>/&mu;, where &kappa;<sub>1</sub> is the total (continuum and line) opacity per unit mass of the top layer; polarised radiative transfer uses the full propagation matrix of that layer.
+The slab attenuates the emergent intensity and adds its own emission.
+`TOPBOUNDARY=1` corresponds to the opacity per unit mass of the top layer extending unchanged to *m* = 0, as in ATLAS and Turbospectrum; `TOPBOUNDARY=0.5` to an opacity per unit mass decreasing linearly from that value to zero at *m* = 0.
+In spherical models the slab is applied where each ray leaves the atmosphere and, for rays that do not reach the deepest layer, also where they enter it.
+Allowed range 0 to 2.
+
+### `SCATTERING`
+
+With `SCATTERING=1` the continuum scattering opacity - Thomson scattering by free electrons and Rayleigh scattering by H I, He I and H<sub>2</sub> - enters the source function as coherent, isotropic scattering instead of absorption: *S* = (&eta; + &sigma;*J*)/&chi;, where &eta; is the thermal (LTE or NLTE) emissivity, &sigma; the scattering opacity, &chi; the total opacity and *J* the mean intensity.
+*J* is computed at every wavelength, from the continuum opacity for the continuum spectrum and from the total opacity for the line spectrum. Line opacity is treated as absorption.
+In plane-parallel models *J* is obtained from a Feautrier solution with four angles; in spherical models from the moment equations with Eddington factors from rays through the atmosphere.
+In polarised radiative transfer the scattered radiation is unpolarised and *J* is computed with the Zeeman absorption averaged over directions.

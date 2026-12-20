@@ -8,8 +8,9 @@
 !
 ! =============================================================================================
 !
-! FastSpec computes emergent intensity and flux spectra of stars in LTE from plane-parallel
-! or spherical model atmospheres. The code is built for speed and versatility: all major 
+! FastSpec computes emergent intensity and flux spectra of stars from plane-parallel or
+! spherical model atmospheres, in LTE or with NLTE departure coefficients for the lines of
+! selected species. The code is built for speed and versatility: all major
 ! loops are OpenMP parallel, contribution of each spectral line is restricted to an 
 ! adaptively determined wavelength window, and memory use is capped by a user-defined RAM 
 ! limit. This allows molecular line lists containing hundreds of millions of lines to be 
@@ -19,7 +20,8 @@
 !
 ! Main components of the calculation:
 !  - chemical equilibrium and ionisation balance from the modified SME EOS package, providing
-!    number densities and partition functions of atoms, ions and molecules
+!    number densities and partition functions of atoms, ions and molecules; optionally the
+!    hydrostatic structure re-solved for changed abundances
 !  - continuum opacities, largely following the continuous opacity routines of the
 !    ATLAS/SYNTHE codes by R. L. Kurucz
 !  - hydrogen bound-bound and bound-free opacity in the occupation probability formalism
@@ -27,8 +29,10 @@
 !    tables of Lemke (1997) or Stehle & Hutcheon (1999), or from a corrected HLINOP
 !  - line absorption with radiative, quadratic Stark and van der Waals damping using
 !    fast table-based Voigt and Faraday-Voigt profile functions
+!  - NLTE line opacity and source function from departure coefficients of the line levels
 !  - radiative transfer with DELO-Bezier formal solvers (scalar and Stokes-vector versions)
-!    for plane-parallel and spherical model atmospheres
+!    for plane-parallel and spherical model atmospheres, optionally with coherent continuum
+!    scattering and an isothermal slab above the top layer
 !  - disk integration and convolution with rotational, radial-tangential macroturbulence
 !    and Gaussian profiles
 !
@@ -59,6 +63,9 @@ PROGRAM FastSpec
   CHARACTER(16) :: ScaleStr
   CHARACTER(1024) :: Msg
   LOGICAL :: MagResident = .FALSE.
+  LOGICAL :: NlteIn, Wvac
+  INTEGER :: Nrec
+  INTEGER, ALLOCATABLE :: Irec(:)
 
   ! Report code name, version, contact e-mail and compilation date
   CALL ShowVersion
@@ -250,10 +257,18 @@ PROGRAM FastSpec
       MagResident = .FALSE.
     END IF
 
+    ! NLTE departure coefficients given for this line list
+    NlteIn = LEN_TRIM(NlteFiles(i)) > 0
+    Wvac = .FALSE.
+
     ! mixed-species atomic line list
     IF (LineListType(i) <= 0) THEN
     
-      CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode)
+      IF (NlteIn) THEN
+        CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode, Irec=Irec, Nrec=Nrec, Wvac=Wvac)
+      ELSE
+        CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode)
+      END IF
       Lines => LinesA
     
       ! content of the line list
@@ -317,10 +332,18 @@ PROGRAM FastSpec
       END IF
 
       IF (IsHDF5(LineListFiles(i))) THEN
-        CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode)
+        IF (NlteIn) THEN
+          CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode, Irec=Irec, Nrec=Nrec, Wvac=Wvac)
+        ELSE
+          CALL ReadHDF(LineListFiles(i), .TRUE., MolName, MolIon, MolCode)
+        END IF
         AtmName = 'Magnetic mixed atom'
       ELSE
-        CALL ReadAscMag(LineListFiles(i))
+        IF (NlteIn) THEN
+          CALL ReadAscMag(LineListFiles(i), Irec=Irec, Nrec=Nrec)
+        ELSE
+          CALL ReadAscMag(LineListFiles(i))
+        END IF
         AtmName = 'Magnetic atom/molecule'
       END IF
       Lines => LinesZ
@@ -339,11 +362,15 @@ PROGRAM FastSpec
 
     END IF
 
+    ! NLTE departure coefficients of the lines of this list
+    IF (NlteIn .AND. Nlines > 0) CALL ReadNLTE(i, Irec, Nrec, Wvac)
+
     ! update read line counter
     NlinesTot = NlinesTot + Nlines
 
-    ! reset used-line counter
+    ! reset used-line counters
     NlinesUse = 0
+    NlinesNlte = 0
 
     ! if this is hydrogen line list, HLineopCalc must be called even for Nlines=0 to get BF opacity
     IF (LineListType(i) == -1) THEN
@@ -376,6 +403,7 @@ PROGRAM FastSpec
     ! report time spent on opacity calculations
     IF (Verbose >= 1) THEN
       CALL ProgressClear
+      IF (NlteIn) WRITE(*, '(A, I0, A)', ADVANCE='NO') 'NLTE lines: ', NlinesNlte, ' :: '
       WRITE(*,'(A, I0, A)') 'Lines used: ', NlinesUse, ', Time spent: ' // Stime
     END IF
     
@@ -384,6 +412,11 @@ PROGRAM FastSpec
     IF (ALLOCATED(LinesA)) DEALLOCATE(LinesA)
     IF (ALLOCATED(LinesZ)) DEALLOCATE(LinesZ)
     NULLIFY(Lines)
+
+    ! release the NLTE data of this line list
+    IF (NlteList) DEALLOCATE(LinNlte, NlteLlo, NlteLup, NlteB)
+    NlteList = .FALSE.
+    IF (ALLOCATED(Irec)) DEALLOCATE(Irec)
     
     ! update used line counter
     NlinesUseTot = NlinesUseTot + NlinesUse
@@ -405,7 +438,9 @@ PROGRAM FastSpec
         Msg = ' Plane-parallel'
       END IF
       IF (Magnetic) Msg = TRIM(Msg) // ' polarised'
-      WRITE(*, '(A)', ADVANCE='NO') TRIM(Msg) // ' radiative transfer :: '
+      Msg = TRIM(Msg) // ' radiative transfer'
+      IF (Scattering) Msg = TRIM(Msg) // ' with continuum scattering'
+      WRITE(*, '(A)', ADVANCE='NO') TRIM(Msg) // ' :: '
     END IF
 
     ! start timer

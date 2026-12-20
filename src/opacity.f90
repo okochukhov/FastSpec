@@ -4,10 +4,10 @@
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
 ! opacity.f90: line opacity calculations - the line opacity kernel with per-depth and
-! per-line precomputation, accumulation of single- and multi-line opacity on the
-! wavelength grid, Zeeman-split magnetic line opacity including anomalous dispersion
-! terms, and support routines for adaptive line windowing and RAM-limited processing
-! of large line lists.
+! per-line precomputation, NLTE line opacity and excess emissivity from departure
+! coefficients, accumulation of single- and multi-line opacity on the wavelength grid,
+! Zeeman-split magnetic line opacity including anomalous dispersion terms, and support
+! routines for adaptive line windowing and RAM-limited processing of large line lists.
 !
 ! =============================================================================================
 
@@ -291,6 +291,31 @@ MODULE Opacity
     LinCopL = LinCopL * FractionPF(XC%IxPF, itau)
 
   END SUBROUTINE XlineDepth
+
+  ! NLTE central line opacity and excess emissivity of the line described by XC, entry k
+  ! of the NLTE file, from its LTE central opacity at all depths
+  SUBROUTINE XlineNlte(XC, k, LinCopL, LinCexL)
+
+    TYPE(XlineCoef), INTENT(IN) :: XC
+    INTEGER, INTENT(IN) :: k
+    REAL(8), INTENT(INOUT) :: LinCopL(Ntau)
+    REAL(8), INTENT(OUT) :: LinCexL(Ntau)
+    INTEGER :: itau
+    REAL(8) :: E, Blo, Bup
+
+    DO itau = 1, Ntau
+
+      ! stimulated emission factor and departure coefficients of the two levels
+      E = EXP(-XC%Hnux / XlnKbT(itau))
+      Blo = NlteB(itau, NlteLlo(k))
+      Bup = NlteB(itau, NlteLup(k))
+
+      ! excess emissivity and net opacity
+      LinCexL(itau) = LinCopL(itau) * (Bup - Blo) / (1d0 - E)
+      LinCopL(itau) = LinCopL(itau) * ((Blo - Bup * E) / (1d0 - E))
+    END DO
+
+  END SUBROUTINE XlineNlte
   
   ! Total line opacity for given wavelength. 
   ! Line center opacity and Voigt function parameters taken from global arrays.
@@ -301,7 +326,7 @@ MODULE Opacity
     REAL(8), INTENT(IN) :: Wl
     REAL(8), INTENT(OUT) :: Linop(Ntau)
     REAL(8) :: A, V, Vgt, dWl0, dWl
-    LOGICAL :: Mark
+    LOGICAL :: MarkSkip
 
     ! initialize opacity accumulator
     Linop = 0d0
@@ -311,10 +336,10 @@ MODULE Opacity
 
       ! extract the mark (bit 0, weak line) and wide (bit 3, line processed
       ! outside the block scheme) flags from the joint flag
-      Mark = BTEST(LinFlag(iline), 0) .OR. BTEST(LinFlag(iline), 3)
+      MarkSkip = BTEST(LinFlag(iline), 0) .OR. BTEST(LinFlag(iline), 3)
 
       ! skip this line
-      IF (Mark .OR. iwl < Ileft(iline) .OR. iwl > Iright(iline)) CYCLE
+      IF (MarkSkip .OR. iwl < Ileft(iline) .OR. iwl > Iright(iline)) CYCLE
 
       ! He I Stark table entry from bits 8-15 of the joint flag (0 = no line shift)
       ihe = IBITS(LinFlag(iline), 8, 8)
@@ -345,14 +370,69 @@ MODULE Opacity
     
   END SUBROUTINE LineOpacity1
 
-  ! Single-line opacity for a given wavelength.
-  ! Line center opacity and Voigt function parameters taken from input arrays.
-  SUBROUTINE LineOpacity2(Wl, iline, iwl, LinCopL, LinVvgtL, LinAvgtL, Linop)
+  ! Total line opacity and NLTE excess emissivity for given wavelength.
+  ! Line center opacity, excess emissivity and Voigt function parameters taken from global arrays.
+  SUBROUTINE LineOpacity1N(Wl, L1, L2, iwl, Loff, Linop, Linex)
+
+    INTEGER, INTENT(IN) :: L1, L2, Loff, iwl
+    INTEGER :: iline, itau, ihe
+    REAL(8), INTENT(IN) :: Wl
+    REAL(8), INTENT(OUT) :: Linop(Ntau), Linex(Ntau)
+    REAL(8) :: A, V, Vgt, dWl0, dWl
+    LOGICAL :: MarkSkip, IsNlte
+
+    ! initialize opacity and emissivity accumulators
+    Linop = 0d0
+    Linex = 0d0
+
+    ! loop through lines contributing to this wavelength
+    DO iline = L1, L2
+
+      ! weak (bit 0) and wide (bit 3) lines are skipped
+      MarkSkip = BTEST(LinFlag(iline), 0) .OR. BTEST(LinFlag(iline), 3)
+      IF (MarkSkip .OR. iwl < Ileft(iline) .OR. iwl > Iright(iline)) CYCLE
+
+      ! He I Stark table entry from bits 8-15 of the joint flag (0 = no line shift)
+      ihe = IBITS(LinFlag(iline), 8, 8)
+
+      ! NLTE line (bit 4)
+      IsNlte = BTEST(LinFlag(iline), 4)
+
+      ! wavelength offset from the line center
+      dWl0 = Wl - Wlcent(iline)
+
+      ! loop over depths
+      DO itau = 1, Ntau
+        dWl = dWl0
+        IF (ihe > 0) dWl = dWl0 - HeShf(itau,ihe)
+        V = dWl * LinVvgt(itau,iline - Loff)
+        A = LinAvgt(itau,iline - Loff)
+        Vgt = HVoigt(A, V)
+
+        ! accumulate opacity and NLTE excess emissivity
+        Linop(itau) = Linop(itau) + Vgt * LinCop(itau,iline - Loff)
+        IF (IsNlte) Linex(itau) = Linex(itau) + Vgt * LinCex(itau,iline - Loff)
+      END DO
+    END DO
+
+    ! divide by the standard opacity for motype = 1
+    IF (Motype == 1) THEN
+      Linop = Linop / ContOpacStd
+      Linex = Linex / ContOpacStd
+    END IF
+
+  END SUBROUTINE LineOpacity1N
+
+  ! Single-line opacity and optional NLTE excess emissivity for a given wavelength.
+  ! Line center opacity, excess emissivity and Voigt function parameters taken from input arrays.
+  SUBROUTINE LineOpacity2(Wl, iline, iwl, LinCopL, LinVvgtL, LinAvgtL, Linop, LinCexL, Linex)
 
     INTEGER, INTENT(IN) :: iline, iwl
     INTEGER :: itau, ihe
     REAL(8), INTENT(IN) :: Wl, LinCopL(Ntau), LinVvgtL(Ntau), LinAvgtL(Ntau)
+    REAL(8), INTENT(IN), OPTIONAL :: LinCexL(Ntau)
     REAL(8), INTENT(OUT) :: Linop(Ntau)
+    REAL(8), INTENT(OUT), OPTIONAL :: Linex(Ntau)
     REAL(8) :: V, dWl0, dWl
 
     ! initialize opacity accumulator
@@ -375,30 +455,40 @@ MODULE Opacity
         IF (ihe > 0) dWl = dWl0 - HeShf(itau,ihe)
         V = dWl * LinVvgtL(itau)
 
-        ! Voigt function profile scaled by the opacity coefficient
-        Linop(itau) = HVoigt(LinAvgtL(itau), V) * LinCopL(itau)
+        ! Voigt function profile
+        Linop(itau) = HVoigt(LinAvgtL(itau), V)
       END DO
     END IF
 
+    ! profile scaled by the excess emissivity and opacity coefficients
+    IF (PRESENT(Linex)) Linex = Linop * LinCexL
+    Linop = Linop * LinCopL
+
     ! divide by the standard opacity for motype = 1
-    IF (Motype == 1) Linop = Linop / ContOpacStd
+    IF (Motype == 1) THEN
+      Linop = Linop / ContOpacStd
+      IF (PRESENT(Linex)) Linex = Linex / ContOpacStd
+    END IF
 
   END SUBROUTINE LineOpacity2
 
-  ! Multi-line magnetic opacity for a given wavelength: returns the six Zeeman absorption/dispersion 
-  ! profiles (Php, Phb, Phr, Psp, Psb, Psr) that build the Stokes propagation matrix.
-  ! Line center opacity and Voigt function parameters taken from global arrays.
-  SUBROUTINE MagLineOpacity1(Wl, L1, L2, iwl, Loff, MagLinop)
+  ! Multi-line magnetic opacity and NLTE excess emissivity for a given wavelength: the six Zeeman
+  ! absorption/dispersion profiles and the three excess emissivity profiles (pi, sigma_b, sigma_r),
+  ! zero without NLTE lines.
+  ! Line center opacity, excess emissivity and Voigt function parameters taken from global arrays.
+  SUBROUTINE MagLineOpacity1(Wl, L1, L2, iwl, Loff, MagLinop, MagLinex)
 
     INTEGER, INTENT(IN) :: L1, L2, Loff, iwl
     INTEGER :: iline, il, itau, k, Nsh, ihe
     REAL(8), INTENT(IN) :: Wl
-    REAL(8), INTENT(OUT) :: MagLinop(6, Ntau)
-    REAL(8) :: Xn, sc, Vbase, V, Vgt, Fvgt, Str
+    REAL(8), INTENT(OUT) :: MagLinop(6, Ntau), MagLinex(3, Ntau)
+    REAL(8) :: Xn, Xe, sc, Vbase, Vgt, Fvgt, Pa, Pd
+    LOGICAL :: IsNlte
     TYPE(FvLine) :: FL
 
-    ! initialize the six profile accumulators
+    ! initialize the profile accumulators
     MagLinop = 0d0
+    MagLinex = 0d0
 
     ! loop through lines contributing to this wavelength
     DO iline = L1, L2
@@ -414,10 +504,15 @@ MODULE Opacity
       ! He I Stark table entry from bits 8-15 of the joint flag (0 = no line shift)
       ihe = IBITS(LinFlag(iline), 8, 8)
 
+      ! NLTE line (bit 4)
+      IsNlte = BTEST(LinFlag(iline), 4)
+
       ! loop over depths
       DO itau = 1, Ntau
         FL    = FvLineInit(LinAvgt(itau, il))           ! cached a-state of the Voigt damping parameter
         Xn    = LinCop(itau, il)                        ! central opacity coefficient
+        Xe    = 0d0                                     ! central excess emissivity coefficient
+        IF (IsNlte) Xe = LinCex(itau, il)
         sc    = LinVvgt(itau, il)                       ! 1 / Doppler width
         Vbase = (Wl - Wlcent(iline)) * sc               ! offset from line center in Doppler units
 
@@ -425,32 +520,41 @@ MODULE Opacity
         IF (ihe > 0) Vbase = Vbase - HeShf(itau,ihe) * sc
 
         ! pi components -> php, psp
+        Pa = 0d0
+        Pd = 0d0
         DO k = 1, LinesZ(iline)%Npi
-          V = Vbase - LinesZ(iline)%SplPi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrPi(k)
-          MagLinop(1, itau) = MagLinop(1, itau) + Str * Vgt
-          MagLinop(4, itau) = MagLinop(4, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplPi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrPi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrPi(k) * Fvgt
         END DO
+        MagLinop(1, itau) = MagLinop(1, itau) + Xn * Pa
+        MagLinop(4, itau) = MagLinop(4, itau) + Xn * Pd
+        MagLinex(1, itau) = MagLinex(1, itau) + Xe * Pa
 
         ! blue sigma components (first half) -> phb, psb
         Nsh = LinesZ(iline)%Nsi / 2
+        Pa = 0d0
+        Pd = 0d0
         DO k = 1, Nsh
-          V = Vbase - LinesZ(iline)%SplSi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrSi(k)
-          MagLinop(2, itau) = MagLinop(2, itau) + Str * Vgt
-          MagLinop(5, itau) = MagLinop(5, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplSi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrSi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrSi(k) * Fvgt
         END DO
+        MagLinop(2, itau) = MagLinop(2, itau) + Xn * Pa
+        MagLinop(5, itau) = MagLinop(5, itau) + Xn * Pd
+        MagLinex(2, itau) = MagLinex(2, itau) + Xe * Pa
 
         ! red sigma components (second half) -> phr, psr
+        Pa = 0d0
+        Pd = 0d0
         DO k = Nsh + 1, LinesZ(iline)%Nsi
-          V = Vbase - LinesZ(iline)%SplSi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrSi(k)
-          MagLinop(3, itau) = MagLinop(3, itau) + Str * Vgt
-          MagLinop(6, itau) = MagLinop(6, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplSi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrSi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrSi(k) * Fvgt
         END DO
+        MagLinop(3, itau) = MagLinop(3, itau) + Xn * Pa
+        MagLinop(6, itau) = MagLinop(6, itau) + Xn * Pd
+        MagLinex(3, itau) = MagLinex(3, itau) + Xe * Pa
       END DO
     END DO
 
@@ -458,6 +562,7 @@ MODULE Opacity
     IF (Motype == 1) THEN
       DO itau = 1, Ntau
         MagLinop(:, itau) = MagLinop(:, itau) / ContOpacStd(itau)
+        MagLinex(:, itau) = MagLinex(:, itau) / ContOpacStd(itau)
       END DO
     END IF
 
@@ -519,21 +624,23 @@ MODULE Opacity
 
   END SUBROUTINE MagLineOpacity2
 
-  ! Single-line magnetic opacity for a given wavelength: the six Zeeman
-  ! absorption/dispersion profiles of one line, with the line center opacity and
-  ! Voigt function parameters taken from input arrays. Used to accumulate wide
-  ! lines that are processed outside the block segmentation.
-  SUBROUTINE MagLineOpacity3(Wl, iline, iwl, LinCopL, LinVvgtL, LinAvgtL, MagLinop)
+  ! Single-line magnetic opacity and NLTE excess emissivity for a given wavelength: the six
+  ! Zeeman absorption/dispersion profiles and the three excess emissivity profiles of one wide
+  ! line, with the line center opacity, excess emissivity (zero for an LTE line) and Voigt
+  ! function parameters taken from input arrays. Used to accumulate wide lines that are
+  ! processed outside the block segmentation.
+  SUBROUTINE MagLineOpacity3(Wl, iline, iwl, LinCopL, LinCexL, LinVvgtL, LinAvgtL, MagLinop, MagLinex)
 
     INTEGER, INTENT(IN) :: iline, iwl
     INTEGER :: itau, k, Nsh, ihe
-    REAL(8), INTENT(IN) :: Wl, LinCopL(Ntau), LinVvgtL(Ntau), LinAvgtL(Ntau)
-    REAL(8), INTENT(OUT) :: MagLinop(6, Ntau)
-    REAL(8) :: Xn, sc, Vbase, V, Vgt, Fvgt, Str
+    REAL(8), INTENT(IN) :: Wl, LinCopL(Ntau), LinCexL(Ntau), LinVvgtL(Ntau), LinAvgtL(Ntau)
+    REAL(8), INTENT(OUT) :: MagLinop(6, Ntau), MagLinex(3, Ntau)
+    REAL(8) :: Xn, Xe, sc, Vbase, Vgt, Fvgt, Pa, Pd
     TYPE(FvLine) :: FL
 
-    ! initialize the six profile accumulators
+    ! initialize the profile accumulators
     MagLinop = 0d0
+    MagLinex = 0d0
 
     ! accumulate over depths only if this line contributes at this wavelength
     IF (iwl >= Ileft(iline) .AND. iwl <= Iright(iline)) THEN
@@ -545,6 +652,7 @@ MODULE Opacity
       DO itau = 1, Ntau
         FL    = FvLineInit(LinAvgtL(itau))              ! cached a-state of the Voigt damping parameter
         Xn    = LinCopL(itau)                           ! central opacity coefficient
+        Xe    = LinCexL(itau)                           ! central excess emissivity coefficient
         sc    = LinVvgtL(itau)                          ! 1 / Doppler width
         Vbase = (Wl - Wlcent(iline)) * sc               ! offset from line center in Doppler units
 
@@ -552,32 +660,41 @@ MODULE Opacity
         IF (ihe > 0) Vbase = Vbase - HeShf(itau,ihe) * sc
 
         ! pi components -> php, psp
+        Pa = 0d0
+        Pd = 0d0
         DO k = 1, LinesZ(iline)%Npi
-          V = Vbase - LinesZ(iline)%SplPi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrPi(k)
-          MagLinop(1, itau) = MagLinop(1, itau) + Str * Vgt
-          MagLinop(4, itau) = MagLinop(4, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplPi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrPi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrPi(k) * Fvgt
         END DO
+        MagLinop(1, itau) = MagLinop(1, itau) + Xn * Pa
+        MagLinop(4, itau) = MagLinop(4, itau) + Xn * Pd
+        MagLinex(1, itau) = MagLinex(1, itau) + Xe * Pa
 
         ! blue sigma components (first half) -> phb, psb
         Nsh = LinesZ(iline)%Nsi / 2
+        Pa = 0d0
+        Pd = 0d0
         DO k = 1, Nsh
-          V = Vbase - LinesZ(iline)%SplSi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrSi(k)
-          MagLinop(2, itau) = MagLinop(2, itau) + Str * Vgt
-          MagLinop(5, itau) = MagLinop(5, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplSi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrSi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrSi(k) * Fvgt
         END DO
+        MagLinop(2, itau) = MagLinop(2, itau) + Xn * Pa
+        MagLinop(5, itau) = MagLinop(5, itau) + Xn * Pd
+        MagLinex(2, itau) = MagLinex(2, itau) + Xe * Pa
 
         ! red sigma components (second half) -> phr, psr
+        Pa = 0d0
+        Pd = 0d0
         DO k = Nsh + 1, LinesZ(iline)%Nsi
-          V = Vbase - LinesZ(iline)%SplSi(k) * sc
-          CALL FVoigtLine(FL, V, Vgt, Fvgt)
-          Str = Xn * LinesZ(iline)%StrSi(k)
-          MagLinop(3, itau) = MagLinop(3, itau) + Str * Vgt
-          MagLinop(6, itau) = MagLinop(6, itau) + Str * Fvgt
+          CALL FVoigtLine(FL, Vbase - LinesZ(iline)%SplSi(k) * sc, Vgt, Fvgt)
+          Pa = Pa + LinesZ(iline)%StrSi(k) * Vgt
+          Pd = Pd + LinesZ(iline)%StrSi(k) * Fvgt
         END DO
+        MagLinop(3, itau) = MagLinop(3, itau) + Xn * Pa
+        MagLinop(6, itau) = MagLinop(6, itau) + Xn * Pd
+        MagLinex(3, itau) = MagLinex(3, itau) + Xe * Pa
       END DO
     END IF
 
@@ -585,6 +702,7 @@ MODULE Opacity
     IF (Motype == 1) THEN
       DO itau = 1, Ntau
         MagLinop(:, itau) = MagLinop(:, itau) / ContOpacStd(itau)
+        MagLinex(:, itau) = MagLinex(:, itau) / ContOpacStd(itau)
       END DO
     END IF
 
@@ -739,12 +857,24 @@ MODULE Opacity
     IF (ALLOCATED(MagLineOpac)) &
       UseRAM = UseRAM + 6d0 * STORAGE_SIZE(0d0) * REAL(Ntau,8) * REAL(Nwl,8) * Bit2GB    ! MagLineOpac
 
+    ! NLTE excess emissivity arrays and line index
+    IF (ALLOCATED(NlteExc)) &
+      UseRAM = UseRAM + STORAGE_SIZE(0d0) * REAL(Ntau,8) * REAL(Nwl,8) * Bit2GB          ! NlteExc
+    IF (ALLOCATED(MagNlteExc)) &
+      UseRAM = UseRAM + 3d0 * STORAGE_SIZE(0d0) * REAL(Ntau,8) * REAL(Nwl,8) * Bit2GB    ! MagNlteExc
+    IF (ALLOCATED(LinNlte)) UseRAM = UseRAM + STORAGE_SIZE(0) * REAL(Nlines,8) * Bit2GB  ! LinNlte
+
+    ! scattering part of the continuum opacity
+    IF (ALLOCATED(ScatOpac)) &
+      UseRAM = UseRAM + STORAGE_SIZE(0d0) * REAL(Ntau,8) * REAL(Nwl,8) * Bit2GB          ! ScatOpac
+
     ! Nwl arrays
     UseRAM = UseRAM + STORAGE_SIZE(0d0) * REAL(Nwl,8) * Bit2GB                           ! Wave
     UseRAM = UseRAM + 2d0 * STORAGE_SIZE(0) * REAL(Nwl,8) * Bit2GB                       ! Lstart, Lstop
     
-    ! three Ntau * Nlines arrays
+    ! three Ntau * Nlines arrays, four with NLTE excess emissivity
     RAM3 = 3d0 * STORAGE_SIZE(0d0) * REAL(Ntau,8) * Bit2GB
+    IF (NlteList) RAM3 = RAM3 * 4d0 / 3d0
 
     ! Number of lines that can be fitted in remaining memory
     Xfit = (MaxRAM - UseRAM) / RAM3

@@ -1,10 +1,20 @@
 # Changelog
 
-## changes since release 1.2
+FastSpec documentation: [README](README.md) · [Input keywords](README_INPUT.md) · [HDF5 formats](README_HDF5.md) · [Changelog](CHANGELOG.md)
+
+## release 2.0 - code version 4.0 - 2026-12-20
+
+### Added
+
+- `TOPBOUNDARY` keyword adding an isothermal slab above the top layer of the model atmosphere (see [README_INPUT.md](README_INPUT.md#topboundary)).
+- NLTE line opacity and source function from precomputed departure coefficients, given as an optional NLTE file of an atomic or hydrogen line list (see `LINES` in [README_INPUT.md](README_INPUT.md#lines)).
+- `SCATTERING` keyword treating the continuum Thomson and Rayleigh scattering as coherent scattering in the source function instead of absorption (see [README_INPUT.md](README_INPUT.md#scattering)).
 
 ### Changed
 
 - Fixed the `h5open_f failed` error when reading HDF5 line lists with HDF5 library versions 1.10.10, 1.10.11, 1.12.3 and 1.14.0.
+- Top model atmosphere layer check revised, resulting in fewer models affected by the top layer removal.
+- Line-list file paths containing blanks must be enclosed in quotes (see `LINES` in [README_INPUT.md](README_INPUT.md#lines)).
 
 ## release 1.2 - code version 3.4 - 2026-11-16
 

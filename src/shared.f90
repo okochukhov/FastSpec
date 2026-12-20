@@ -3,12 +3,11 @@
 ! This file is part of FastSpec, a fast stellar spectrum synthesis code developed by
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
-! shared.f90: data modules shared by all parts of the code - physical constants,
-! reference solar abundances and isotopic fractions, input configuration with global flags
-! and tuning parameters,
-! line list records and per-line work arrays, the model atmosphere structure with derived
-! thermodynamic quantities, and the wavelength grid with opacity and emergent spectrum
-! arrays
+! shared.f90: data modules shared by all parts of the code - physical constants, reference
+! solar abundances and isotopic fractions, the input configuration with global flags and
+! tuning parameters, line list records and per-line work arrays, the model atmosphere 
+! structure with derived thermodynamic quantities, and the wavelength grid with opacity, 
+! NLTE emissivity, scattering opacity and emergent spectrum arrays
 !
 ! =============================================================================================
 
@@ -411,31 +410,48 @@ MODULE Config
   INTEGER, ALLOCATABLE :: LineListType(:)
   REAL(8), ALLOCATABLE :: GfScale(:)
   CHARACTER(1024), ALLOCATABLE :: LineListFiles(:)
+  CHARACTER(1024), ALLOCATABLE :: NlteFiles(:)
   CHARACTER(64), ALLOCATABLE :: MolCodeStd(:)
 
   ! default global flags and parameters
-  REAL(8) :: LimitRAM = 16d0           ! RAM limit in GB for large arrays
-  REAL(8) :: EpsOpac = 1d-4            ! line opacity inclusion parameter
-  REAL(8) :: VWfudge = 1d0             ! scaling of Unsold van der Waals broadening
-  REAL(8) :: H2Brd = 0d0               ! scaling of H2 contribution to van der Waals broadening
-  REAL(8) :: VWmol = 0d0               ! van der Waals constant for all molecular lines
-  LOGICAL :: MolBrd = .FALSE.          ! apply van der Waals and Stark broadening to molecular lines if present in the line list
-  LOGICAL :: BfKurucz = .FALSE.        ! use ATLAS/Kurucz H bound-free cross section or MARCS implementation
-  INTEGER :: Bframe = 0                ! magnetic field reference frame
-  INTEGER :: Hprof = 2                 ! H bound-bound opacity treatment
-  LOGICAL :: Hydrostat = .FALSE.       ! re-solve the hydrostatic structure for abundances differing from the model atmosphere
-  INTEGER :: Verbose = 1               ! verbosity level
+  REAL(8) :: LimitRAM = 16d0                     ! RAM limit in GB for large arrays
+  REAL(8) :: EpsOpac = 1d-4                      ! line opacity inclusion parameter
+  REAL(8) :: VWfudge = 1d0                       ! scaling of Unsold van der Waals broadening
+  REAL(8) :: H2Brd = 0d0                         ! scaling of H2 contribution to van der Waals broadening
+  REAL(8) :: VWmol = 0d0                         ! van der Waals constant for all molecular lines
+  REAL(8) :: TopBoundary = 0d0                   ! optical thickness factor of the isothermal slab above the top layer
+  REAL(8) :: NlteWait = 0d0                      ! maximum time (s) to wait for a missing NLTE departure coefficient file
+  INTEGER :: Bframe = 0                          ! magnetic field reference frame
+  INTEGER :: Hprof = 2                           ! H bound-bound opacity treatment
+  INTEGER :: Verbose = 1                         ! verbosity level
+  LOGICAL :: MolBrd = .FALSE.                    ! apply van der Waals and Stark broadening to molecular lines if present in the line list
+  LOGICAL :: BfKurucz = .FALSE.                  ! use ATLAS/Kurucz H bound-free cross section or MARCS implementation
+  LOGICAL :: Hydrostat = .FALSE.                 ! re-solve the hydrostatic structure for abundances differing from the model atmosphere
+  LOGICAL :: Scattering = .FALSE.                ! coherent continuum scattering in the source function
+
+  ! NLTE setup
+  REAL(8), PARAMETER :: NlteOpacMin = 1d-2       ! floor on the NLTE total opacity relative to the continuum
+
+  ! continuum scattering setup
+  REAL(8), PARAMETER :: ScatMin = 1d-14          ! mean intensity solved where sigma/chi exceeds this at some depth
+  REAL(8), PARAMETER :: ScatDtMin = 1d-10        ! floor on the optical depth steps of the mean intensity solutions
+  INTEGER, PARAMETER :: ScatNmu = 4              ! Gauss-Legendre angles of the plane-parallel mean intensity
+  INTEGER, PARAMETER :: ScatNcore = 4            ! core rays of the spherical mean intensity
+  INTEGER, PARAMETER :: ScatNvef = 2             ! variable Eddington factor passes of the spherical mean intensity
+  REAL(8) :: ScatMu(ScatNmu), ScatWmu(ScatNmu)   ! angles on (0,1) and weights for ScatNmu
 
   ! parameters for opacity window determination
-  REAL(8), PARAMETER :: DWstart = 0.2d0, DWstep = 2d0, Dwide = 5d3
+  REAL(8), PARAMETER :: DWstart = 0.2d0          ! minimal line opacity window @ 5000 Ang
+  REAL(8), PARAMETER :: DWstep = 2d0             ! scaling factor for line opacity window @ 5000 Ang
+  REAL(8), PARAMETER :: DVwide = 5d3             ! windows exceeding this velocity offset (km/s) classify lines as wide
   
-  ! maximum number of species in EOS; maximum supported ionization stage
-  INTEGER, PARAMETER :: Maxspl = 650
-  INTEGER, PARAMETER :: Maxion = 5
+  ! EOS setup parameters
+  INTEGER, PARAMETER :: Maxspl = 650             ! maximum number of species in EOS
+  INTEGER, PARAMETER :: Maxion = 5               ! maximum supported ionization stage
   
   ! disk-integration parameters
-  INTEGER :: Nmu = 7                   ! default number of mu angles for radiative transfer
-  INTEGER :: DiskQuad = 1              ! disk-integration quadrature
+  INTEGER :: Nmu = 7                             ! default number of mu angles for radiative transfer
+  INTEGER :: DiskQuad = 1                        ! disk-integration quadrature
   REAL(8), ALLOCATABLE :: Xmu(:), Wmu(:)
   
   ! polarised spectrum synthesis; set in Init when a magnetic line list is present
@@ -505,6 +521,12 @@ MODULE LineData
   REAL(8), ALLOCATABLE :: LinCop(:,:), LinVvgt(:,:), LinAvgt(:,:), Wlcent(:)
   CHARACTER(8), ALLOCATABLE :: Elemc(:)
 
+  ! NLTE departure coefficient data
+  LOGICAL :: NlteList = .FALSE.
+  INTEGER :: NlinesNlte = 0
+  INTEGER, ALLOCATABLE :: LinNlte(:), NlteLlo(:), NlteLup(:)
+  REAL(8), ALLOCATABLE :: NlteB(:,:), LinCex(:,:)
+
 END MODULE LineData
 
 ! Model atmosphere data holding module
@@ -544,5 +566,7 @@ MODULE SpecData
   REAL(8), ALLOCATABLE :: SpL(:,:), SpC(:,:), SfL(:), SfC(:)
   REAL(8), ALLOCATABLE :: MagLineOpac(:,:,:)
   REAL(8), ALLOCATABLE :: SpZ(:,:,:)
+  REAL(8), ALLOCATABLE :: NlteExc(:,:), MagNlteExc(:,:,:)
+  REAL(8), ALLOCATABLE :: ScatOpac(:,:)
   
 END MODULE SpecData

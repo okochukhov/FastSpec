@@ -12,7 +12,8 @@
 !
 ! The occupation probability formalism follows Daeppen, Anderson & Mihalas (ApJ 1987; DAM) and
 ! Hummer & Mihalas (1988), with the charged-perturber term treated as in Hubeny, Hummer & Lanz
-! (A&A 1994; HHL). This implementation supports LTE-only level populations.
+! (A&A 1994; HHL). The line opacity may use NLTE departure coefficients of the line levels;
+! the bound-free opacity is LTE.
 !
 ! Provenance:
 !   Original Fortran77 code (HBOP and the HLINOP line profiles) by Paul Barklem and Nik
@@ -43,7 +44,9 @@
 !     - bound-free opacity at vacuum wavelengths;
 !     - red validity limit of the MARCS Gaunt factor tables as in Turbospectrum;
 !     - no line opacity for upper levels with w < 1e-4 (HPROF >= 1); REFLECT option dropped;
-!     - Lyman alpha satellite table index kept within the tables.
+!     - Lyman alpha satellite table index kept within the tables;
+!     - NLTE departure coefficients per line, giving the net line opacity and the excess line
+!       emissivity, in place of the NLTE level populations of the original.
 !
 ! =============================================================================================
 
@@ -72,6 +75,7 @@ MODULE HydrOpac
   ! Per (depth, line) arrays are dimensioned (Ntau, Nlines) so the innermost depth loop is
   ! stride-1.
   INTEGER :: HbNtau = 0, HbNlin = 0
+  LOGICAL :: HbNlte = .FALSE.                           ! NLTE departure coefficients given
 
   ! Per-depth quantities
   REAL(8), ALLOCATABLE :: HbNh(:)                       ! H I number density (bound-free part)
@@ -101,6 +105,7 @@ MODULE HydrOpac
 
   ! Per (depth, line) quantities
   REAL(8), ALLOCATABLE :: HbPopf(:,:)                   ! Sf*f_nm*(population - stim. emission) factor
+  REAL(8), ALLOCATABLE :: HbPexc(:,:)                   ! Sf*f_nm*NLTE excess emissivity factor
   REAL(8), ALLOCATABLE :: HbHfwid(:,:)                  ! largest half-width (frequency units)
   INTEGER, ALLOCATABLE :: HbNwid(:,:)                   ! index of the dominant broadening mechanism
   REAL(8), ALLOCATABLE :: HbHwlFn(:,:)                  ! Lorentz half-width x Freqnm
@@ -282,10 +287,13 @@ CONTAINS
   ! ne    = electron number density in cm-3
   ! t     = kinetic temperature in K
   ! dop   = reduced Doppler width delta_lambda / lambda_0 = delta_nu / nu_0
-  SUBROUTINE HbopInit(Nl, Nlo, Nup, Waveh, Ntau, Nh, Nhe, Ne, T, Dop)
+  ! blo   = optional NLTE departure coefficients of the lower level of each line
+  ! bup   = optional NLTE departure coefficients of the upper level of each line
+  SUBROUTINE HbopInit(Nl, Nlo, Nup, Waveh, Ntau, Nh, Nhe, Ne, T, Dop, Blo, Bup)
     INTEGER, INTENT(IN) :: Nl, Ntau
     INTEGER, INTENT(IN) :: Nlo(Nl), Nup(Nl)
     REAL(8), INTENT(IN) :: Waveh(Nl), Nh(Ntau), Nhe(Ntau), Ne(Ntau), T(Ntau), Dop(Ntau)
+    REAL(8), INTENT(IN), OPTIONAL :: Blo(Ntau,Nl), Bup(Ntau,Nl)
 
     INTEGER :: L, itau, i, j, k, N, M, Mmn, Ifins, Ipos, iter
     REAL(8) :: T4, T43, Xne16, Pp, A, Kt, Z, Wge(NHlevels), Nhtot(Ntau)
@@ -480,6 +488,13 @@ CONTAINS
     ALLOCATE(HbFinest(14,Nl), HbFinswt(14,Nl), HbIfins(Nl), HbIndx(Nl), HbAlpha(Nl), HbLya(Nl))
     ALLOCATE(HbPopf(Ntau,Nl), HbHfwid(Ntau,Nl), HbNwid(Ntau,Nl), HbHwlFn(Ntau,Nl), HbDopIn(Ntau,Nl))
     ALLOCATE(HbC1(Ntau,Nl), HbC2(Ntau,Nl), HbG1(Ntau,Nl), HbGamS(Ntau,Nl), HbBfac(Ntau,Nl))
+
+    ! NLTE excess emissivity factors
+    HbNlte = PRESENT(Blo) .AND. PRESENT(Bup)
+    IF (HbNlte) THEN
+      ALLOCATE(HbPexc(Ntau,Nl))
+      HbPexc = 0.D0
+    END IF
 
     ! ------------------------------------------------------------------------------------------
     ! Per-depth quantities
@@ -690,8 +705,18 @@ CONTAINS
         ! Line strength: cross-section scale x (population - stimulated emission) factor
         HbPopf(itau,L) = 0.D0
         IF (WH(N,itau) > 0.D0) THEN
-          HbPopf(itau,L) = Sf * Fnm(N,M) * &
-            ( WH(M,itau)/WH(N,itau)*NpH(N,itau) - NpH(M,itau)*GH(N,itau)/GH(M,itau) )
+          IF (HbNlte) THEN
+
+            ! NLTE populations b*N; excess emissivity relative to the net opacity times B
+            HbPopf(itau,L) = Sf * Fnm(N,M) * &
+              ( WH(M,itau)/WH(N,itau)*NpH(N,itau)*Blo(itau,L) - &
+                NpH(M,itau)*GH(N,itau)/GH(M,itau)*Bup(itau,L) )
+            HbPexc(itau,L) = Sf * Fnm(N,M) * WH(M,itau)/WH(N,itau)*NpH(N,itau) * &
+              (Bup(itau,L) - Blo(itau,L))
+          ELSE
+            HbPopf(itau,L) = Sf * Fnm(N,M) * &
+              ( WH(M,itau)/WH(N,itau)*NpH(N,itau) - NpH(M,itau)*GH(N,itau)/GH(M,itau) )
+          END IF
         END IF
 
         ! Impact electron width constants (cf. Stark1)
@@ -736,6 +761,8 @@ CONTAINS
       HbFinest, HbFinswt, HbIfins, HbIndx, HbAlpha, HbLya, HbPopf, HbHfwid, HbNwid, &
       HbHwlFn, HbDopIn, HbC1, HbC2, HbG1, HbGamS, HbBfac)
     IF (ALLOCATED(HtSrc)) DEALLOCATE(HtSrc, HtLu1, HtIlr, HtLumax, HtPhi0, HtLphi, HtD2phi, HtTailA, HtTailB)
+    IF (ALLOCATED(HbPexc)) DEALLOCATE(HbPexc)
+    HbNlte = .FALSE.
     HbNtau = 0
     HbNlin = 0
     HbLyaRadFn = 0.D0
@@ -745,12 +772,13 @@ CONTAINS
   ! Returns the total absorption coefficient due to H bound levels at WAVE for all depth
   ! points at once, employing the occupation probability formalism of Daeppen, Anderson &
   ! Milhalas ApJ 1987 (DAM) extended to non-LTE by Hubeny, Hummer and Lanz A&A 1994 (HHL).
-  ! See HbopInit for the line data; only LTE populations (computed by HbopInit) are supported.
+  ! See HbopInit for the line data and the optional NLTE departure coefficients of the lines.
   !
   ! wave   = interrogation wavelength in A
   ! l1, l2 = first and last index of the lines to include (l1 > l2 for no lines)
   ! total  = returns the total (line + continuous) absorption coefficient at each depth
   ! contin = returns the continuous absorption coefficient at each depth
+  ! exc    = optionally returns the NLTE excess line emissivity at each depth (zero in LTE)
   !
   ! Important parameters
   !
@@ -763,23 +791,26 @@ CONTAINS
   ! original Fortran77 code by Paul Barklem (https://github.com/barklem/hlinop)
   ! adapted to Fortran90 by Oleg Kochukhov (Dec 2025-Jun 2026)
   !
-  SUBROUTINE Hbop(Wave, L1, L2, Total, Contin)
+  SUBROUTINE Hbop(Wave, L1, L2, Total, Contin, Exc)
     INTEGER, INTENT(IN) :: L1, L2
     REAL(8), INTENT(IN) :: Wave
     REAL(8), INTENT(OUT) :: Total(HbNtau), Contin(HbNtau)
+    REAL(8), INTENT(OUT), OPTIONAL :: Exc(HbNtau)
     INTEGER :: i, itau, L
     REAL(8), PARAMETER :: Hcc = Hc * (Vc * 1D5)
     REAL(8), PARAMETER :: Ionh = Hie / erg2ev
     REAL(8), PARAMETER :: A0cm = A0 * 1D2
-    REAL(8) :: Estim(HbNtau)
+    REAL(8) :: Estim(HbNtau), ExcL(HbNtau)
     REAL(8) :: X, Ns2, Ns4, Rih, X1, X2, X13, X23, K, KNs4, HbfW
     REAL(8) :: Neutr, Wneutr, Betac, F, Wion, D, Chi, Wvc
 
-    ! Line opacity components
+    ! Line opacity components; NLTE excess emissivity
     Total = 0.D0
+    ExcL = 0.D0
     DO L = L1, L2
-      CALL HlineAdd(Wave, L, Total)
+      CALL HlineAdd(Wave, L, Total, ExcL)
     END DO
+    IF (PRESENT(Exc)) Exc = ExcL
 
     ! Compute the continuous components - sum over NBF lowest states
     !
@@ -859,7 +890,8 @@ CONTAINS
   END SUBROUTINE Hbop
 
   ! =============================================================================================
-  ! Adds the opacity contribution of H line L at wavelength WAVE to LINE(1:HbNtau).
+  ! Adds the opacity contribution of H line L at wavelength WAVE to LINE(1:HbNtau) and its
+  ! NLTE excess emissivity to EXC(1:HbNtau).
   !
   ! This wrapper ensures lines are not used at unreasonably large detunings:
   !  For red wings:
@@ -868,29 +900,30 @@ CONTAINS
   !  For blue wings:
   !    Cut at appropriate continuum edge.
   ! The cutoff wavelengths are precomputed per line by HbopInit.
-  SUBROUTINE HlineAdd(Wave, L, Line)
+  SUBROUTINE HlineAdd(Wave, L, Line, Exc)
     INTEGER, INTENT(IN) :: L
     REAL(8), INTENT(IN) :: Wave
-    REAL(8), INTENT(INOUT) :: Line(HbNtau)
+    REAL(8), INTENT(INOUT) :: Line(HbNtau), Exc(HbNtau)
 
     IF (Wave >= HbWaveh(L)) THEN
 
       ! Red wing
       IF (Wave <= HbRedcut(L)) THEN
-        CALL HproflAdd(L, Wave, 1.D0, Line)
+        CALL HproflAdd(L, Wave, 1.D0, Line, Exc)
       ELSE IF (HbAlpha(L)) THEN
-        CALL HproflAdd(L, Wave, EXP((HbRedcut(L) - Wave)*1.D-2), Line)
+        CALL HproflAdd(L, Wave, EXP((HbRedcut(L) - Wave)*1.D-2), Line, Exc)
       END IF
     ELSE
 
       ! Blue wing
-      IF (Wave >= HbBluecut(L)) CALL HproflAdd(L, Wave, 1.D0, Line)
+      IF (Wave >= HbBluecut(L)) CALL HproflAdd(L, Wave, 1.D0, Line, Exc)
     END IF
   END SUBROUTINE HlineAdd
 
   ! =============================================================================================
   ! H line profile of line L at wavelength WAVE, evaluated for all depth points and added
-  ! to LINE(1:HbNtau) with the precomputed population factor and the extra factor WEIGHT.
+  ! to LINE(1:HbNtau) with the precomputed population factor and the extra factor WEIGHT;
+  ! in NLTE also to EXC(1:HbNtau) with the excess emissivity factor.
   !
   ! The profile is normalised to unity wrt integration over frequency. The *approximate*
   ! convolution of the original HLINOP is kept:
@@ -902,17 +935,17 @@ CONTAINS
   !  (3) Stark broadening.
   ! All line- and depth-dependent constants come from the HbopInit tables; only the truly
   ! wavelength-dependent factors are evaluated here, once per line (not once per depth).
-  SUBROUTINE HproflAdd(L, Wave, Weight, Line)
+  SUBROUTINE HproflAdd(L, Wave, Weight, Line, Exc)
     INTEGER, INTENT(IN) :: L
     REAL(8), INTENT(IN) :: Wave, Weight
-    REAL(8), INTENT(INOUT) :: Line(HbNtau)
+    REAL(8), INTENT(INOUT) :: Line(HbNtau), Exc(HbNtau)
 
     INTEGER :: i, itau, nf, Nw, Icut, Side
     LOGICAL :: Lya, DoCore, RedSide, LyNear, LySat, LyRed, Far
     REAL(8) :: Delw, AbsDelw, Freq, Freqnm, Del, AbsDel, Freqsq, Frat2, Asq, Del2, Lad, Bz
     REAL(8) :: SqrtWrat, ClFq2, AbsHcDel, AbsDelwO62, Spacing, Gridfreq
     REAL(8) :: Dfine(14), XnatW, XlyH2W, XlyPW, Xfac, Xlymanh2, Xlymanh2plus
-    REAL(8) :: Freq22000, Freq15000, Htot, Hhw, DopIn, Pf, Xst, D
+    REAL(8) :: Freq22000, Freq15000, Htot, Hhw, DopIn, Pf, Xst, D, Ht
 
     REAL(8), PARAMETER :: Clight = Vc * 1d13, Clightcm = Vc * 1d5
 
@@ -1068,7 +1101,9 @@ CONTAINS
         IF (Pf == 0.D0) CYCLE
         IF (HtSrc(itau,L) == 0) CYCLE
         IF (RedSide) Bz = -AbsHcDel/HbKt(itau)
-        Line(itau) = Line(itau) + Weight*Pf*HtEval(itau, L, Side, AbsDel, Lad, Bz)
+        Ht = HtEval(itau, L, Side, AbsDel, Lad, Bz)
+        Line(itau) = Line(itau) + Weight*Pf*Ht
+        IF (HbNlte) Exc(itau) = Exc(itau) + Weight*HbPexc(itau,L)*Ht
       END DO
       RETURN
     END IF
@@ -1134,6 +1169,7 @@ CONTAINS
       END IF
 
       Line(itau) = Line(itau) + Weight*Pf*Htot
+      IF (HbNlte) Exc(itau) = Exc(itau) + Weight*HbPexc(itau,L)*Htot
     END DO
 
   CONTAINS

@@ -1,5 +1,5 @@
 # code version
-VERSION = 3.4
+VERSION = 4.0
 
 # HDF-enabled gfortran compiler
 FF = h5fc
@@ -9,8 +9,9 @@ OSNAME := $(shell uname)
 HOSTNAME := $(shell hostname -s)
 MACHINE := $(shell uname -m)
 
-# standard compiler specific flags.
-FLAG = -O3 -w -fopenmp -flto=auto
+# standard compiler specific flags; a single LTO partition keeps the code generation of each
+# routine independent of how the program is split
+FLAG = -O3 -w -fopenmp -flto=auto -flto-partition=one
 LIBS = 
 
 # EOS is compiled with standard gfortran
@@ -19,7 +20,7 @@ FLAG_EOS = -O3 -std=legacy
 
 # Self-contained ("make static") link options. These are macOS/Homebrew specific.
 MINOS      = -mmacosx-version-min=11.0
-FLAG_STATIC = -O3 -w -flto=auto
+FLAG_STATIC = -O3 -w -flto=auto -flto-partition=one
 HDF5DIR    = $(shell brew --prefix hdf5)/lib
 AECDIR     = $(shell brew --prefix libaec)/lib
 GCCDIR     = $(shell dirname $(shell $(FF_EOS) -print-file-name=libgfortran.a))

@@ -4,10 +4,12 @@
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
 ! synth.f90: high-level spectrum synthesis drivers - initialisation of the wavelength grid,
-! species list and equation of state (Init), continuum opacity (ContopCalc), per-line-list
-! opacity and line-strength drivers (LineopCalc, MagLineopCalc, HLineopCalc with helpers),
-! and the radiative transfer drivers (RadTranCalc, MagRadTranCalc). These orchestrate the
-! low-level kernels in Opacity, HydrOpac, Contop, Solver and the I/O in IOUtils.
+! species list and equation of state (Init), with the optional hydrostatic re-solution of
+! the model structure for changed abundances; continuum opacity (ContopCalc); per-line-list
+! opacity and line-strength drivers (LineopCalc, MagLineopCalc, HLineopCalc, LinStrCalc);
+! the radiative transfer drivers (RadTranCalc, MagRadTranCalc) with NLTE line source
+! functions and optional continuum scattering. These orchestrate the low-level kernels in
+! Opacity, HydrOpac, Contop, Solver and the I/O in IOUtils.
 !
 ! =============================================================================================
 
@@ -30,7 +32,7 @@ CONTAINS
     USE Utils
     USE Voigt, ONLY: VoigtInit
     USE Opacity, ONLY: XlineInit
-    USE Solver, ONLY: SphereInit
+    USE Solver, ONLY: SphereInit, ScatRayInit
 
     IMPLICIT NONE
 
@@ -86,6 +88,19 @@ CONTAINS
       CALL ErrStop(Msg)
     END IF
     ALLOCATE(Lstart(Nwl), Lstop(Nwl))
+
+    ! Coherent scattering part of the continuum opacity
+    IF (Scattering) THEN
+      ALLOCATE(ScatOpac(Ntau,Nwl), STAT=Ierr)
+      IF (Ierr /= 0) THEN
+        WRITE(Msg, '(A, I0, A, I0, A, F0.1, A)') &
+          'Init: out of memory allocating the scattering opacity grid (Ntau=', Ntau, &
+          ' x Nwl=', Nwl, ', ', REAL(Ntau,8)*REAL(Nwl,8)*8d0/1024d0**3, &
+          ' GB). Reduce the wavelength range or increase the step.'
+        CALL ErrStop(Msg)
+      END IF
+      CALL GaussMu(1, ScatNmu, ScatMu, ScatWmu)
+    END IF
   
     ! Line opacity will be accumulated over line lists, so it needs to be initialized once
     LineOpac = 0d0
@@ -304,6 +319,9 @@ CONTAINS
 
     ! Precompute the ray geometry for spherical radiative transfer
     IF (Radius > 0d0 .AND. Nmu > 0) CALL SphereInit
+
+    ! Precompute the rays for the spherical mean intensity of continuum scattering
+    IF (Radius > 0d0 .AND. Scattering) CALL ScatRayInit
 
     ! Determine whether this is a polarised (magnetic) synthesis.
     Magnetic = (MAXVAL(LineListType) == 2) .AND. BfieldSet
@@ -648,7 +666,7 @@ CONTAINS
     USE Utils, ONLY: Air2Vac
 
     INTEGER :: iwl
-    REAL(8) :: Copac(Ntau)
+    REAL(8) :: Copac(Ntau), Sopac(Ntau)
 
     ! Continuum opacity at the standard wavelength with the full H bound-free opacity
     IF (Motype == 1) THEN
@@ -660,9 +678,15 @@ CONTAINS
     CALL ContopSetup(.FALSE.)
 
     ! Loop over wavelengths
-    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Copac)
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Copac, Sopac)
     DO iwl = 1, Nwl
-      CALL Xcont(Air2Vac(Wave(iwl) + Wfirst), Copac)
+      IF (Scattering) THEN
+        CALL Xcont(Air2Vac(Wave(iwl) + Wfirst), Copac, Sopac)
+        IF (Motype == 1) Sopac = Sopac / ContOpacStd
+        ScatOpac(:, iwl) = Sopac
+      ELSE
+        CALL Xcont(Air2Vac(Wave(iwl) + Wfirst), Copac)
+      END IF
       IF (Motype == 1) Copac = Copac / ContOpacStd
       ContOpac(:, iwl) = Copac
     END DO
@@ -718,10 +742,10 @@ CONTAINS
     INTEGER, INTENT(IN) :: NlinesStep
     INTEGER, INTENT(OUT) :: Nwide
     INTEGER :: iline, Nrec
-    REAL(8) :: Dvline
+    REAL(8) :: DVline
 
     Nwide = 0
-    !$OMP PARALLEL DO SCHEDULE(STATIC) DEFAULT(SHARED) PRIVATE(iline, Nrec, Dvline) REDUCTION(+:Nwide)
+    !$OMP PARALLEL DO SCHEDULE(STATIC) DEFAULT(SHARED) PRIVATE(iline, Nrec, DVline) REDUCTION(+:Nwide)
     DO iline = 1, Nlines
 
       ! skip lines already marked as weak
@@ -731,10 +755,10 @@ CONTAINS
       Nrec = WlcIdx(Wave(Iright(iline))) - WlcIdx(Wave(Ileft(iline))) + 1
 
       ! velocity span of this line's window (km/s)
-      Dvline = Vc * (Wave(Iright(iline)) - Wave(Ileft(iline))) / (Wlcent(iline) + Wfirst)
+      DVline = Vc * (Wave(Iright(iline)) - Wave(Ileft(iline))) / (Wlcent(iline) + Wfirst)
 
       ! mark the line as wide
-      IF (Nrec > NlinesStep / 2 .OR. Dvline > Dwide) THEN
+      IF (Nrec > NlinesStep / 2 .OR. DVline > DVwide) THEN
         LinFlag(iline) = IBSET(LinFlag(iline), 3)
         Nwide = Nwide + 1
       END IF
@@ -761,7 +785,8 @@ CONTAINS
                itau, iwl, iwl1, iwl2, Loff, NlinesStep, Ierr, ioffs, Nwide
     INTEGER, ALLOCATABLE :: idx(:)
     REAL(8) :: LinCopL(Ntau), LinVvgtL(Ntau), LinAvgtL(Ntau), LineOpacL(Ntau), ContOpacL(Ntau), dW, MaxOpac
-    LOGICAL :: DoLinStr
+    REAL(8) :: LinCexL(Ntau), LinNetL(Ntau), LineExcL(Ntau), ScatOpacL(Ntau)
+    LOGICAL :: DoLinStr, IsNlte
     CHARACTER(256) :: Msg
     TYPE(XlineCoef) :: XC
 
@@ -786,12 +811,21 @@ CONTAINS
         ' GB). Lower LimitRAM (currently ', LimitRAM, ' GB) for the slower low-memory mode.'
       CALL ErrStop(Msg)
     END IF
+
+    ! Partial NLTE excess emissivity array
+    IF (NlteList) THEN
+      ALLOCATE(LinCex(Ntau, NlinesStep), STAT=Ierr)
+      IF (Ierr /= 0) CALL ErrStop('LineopCalc: out of memory allocating NLTE line emissivity array')
+    END IF
   
     ! Initialize some of the line arrays and counters
     Wlcent = Lines%wl - Wfirst
     Ileft = 1
     Iright = Nwl
     LinFlag = 0
+
+    ! Mark lines with NLTE departure coefficients (bit 4)
+    IF (NlteList) WHERE (LinNlte > 0) LinFlag = IBSET(LinFlag, 4)
   
     ! Line -> global species index map for this file
     IF (ALLOCATED(LinSpcAll(ifile)%Idx)) THEN
@@ -831,7 +865,8 @@ CONTAINS
   
     ! Loop over spectral lines
     !$OMP PARALLEL DO SCHEDULE(GUIDED, 1000) DEFAULT(SHARED) &
-    !$OMP   PRIVATE(iline, iwl, itau, LinCopL, LinVvgtL, LinAvgtL, LineOpacL, ContOpacL, dW, MaxOpac, XC)
+    !$OMP   PRIVATE(iline, iwl, itau, LinCopL, LinVvgtL, LinAvgtL, LineOpacL, ContOpacL, dW, MaxOpac, XC, &
+    !$OMP           LinCexL, LinNetL, LineExcL, IsNlte, ScatOpacL)
     DO iline = 1, Nlines
 
       ! check for extended van der Waals broadening parameter and molecular species;
@@ -856,11 +891,16 @@ CONTAINS
         CALL XlineDepth(itau, XC, LinCopL(itau), LinVvgtL(itau), LinAvgtL(itau))
       END DO
 
+      ! NLTE line: net opacity and excess emissivity
+      IsNlte = BTEST(LinFlag(iline), 4)
+      IF (IsNlte) CALL XlineNlte(XC, LinNlte(iline), LinCopL, LinCexL)
+
       ! store initial central line opacity and Voigt function parameters
       IF (iline <= NlinesStep) THEN
         LinCop(:,iline) = LinCopL
         LinVvgt(:,iline) = LinVvgtL
         LinAvgt(:,iline) = LinAvgtL
+        IF (IsNlte) LinCex(:,iline) = LinCexL
       END IF
     
       ! find lower nearest index of the wavelength array for this line central wavelength
@@ -869,6 +909,12 @@ CONTAINS
       ! continuum opacity at the line center
       dW = (Wlcent(iline) - Wave(iwl)) / (Wave(iwl+1) - Wave(iwl))
       ContOpacL = ContOpac(:,iwl) * (1d0 - dW) + ContOpac(:,iwl+1) * dW
+
+      ! NLTE line selected by the larger of net opacity and emissivity
+      IF (IsNlte) THEN
+        LinNetL = LinCopL
+        LinCopL = MAX(ABS(LinCopL), LinCopL + LinCexL)
+      END IF
 
       ! upper bound of the line-to-continuum opacity ratio: H(a,v) <= 1, so the
       ! central opacity coefficient bounds the line profile at all wavelengths
@@ -897,7 +943,20 @@ CONTAINS
 
       ! central line strength of a retained line for the line strength list
       ELSE IF (DoLinStr) THEN
-        CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline))
+        IF (IsNlte) CALL LineOpacity2(Wlcent(iline), iline, iwl, LinNetL, LinVvgtL, LinAvgtL, LineOpacL, &
+                                      LinCexL, LineExcL)
+        IF (Scattering) THEN
+          ScatOpacL = ScatOpac(:,iwl) * (1d0 - dW) + ScatOpac(:,iwl+1) * dW
+          IF (IsNlte) THEN
+            CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), LineExcL, ScatOpacL)
+          ELSE
+            CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), ScatL=ScatOpacL)
+          END IF
+        ELSE IF (IsNlte) THEN
+          CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), LineExcL)
+        ELSE
+          CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline))
+        END IF
       END IF
 
       ! analytic opacity window; boundary indices are clipped to the wavelength grid
@@ -923,6 +982,10 @@ CONTAINS
       LinVvgt = LinVvgt(:, idx)
       LinAvgt = LinAvgt(:, idx)
       LinSpc = LinSpc(idx)
+      IF (NlteList) THEN
+        LinNlte = LinNlte(idx)
+        LinCex = LinCex(:, idx)
+      END IF
       IF (LineListType(ifile) == 0) THEN
         LinesA = LinesA(idx)
         Lines => LinesA
@@ -939,6 +1002,7 @@ CONTAINS
       DEALLOCATE(LinFlag, Wlcent, Ileft, Iright)
       DEALLOCATE(LinCop, LinVvgt, LinAvgt)
       IF (ALLOCATED(LinStr)) DEALLOCATE(LinStr)
+      IF (ALLOCATED(LinCex)) DEALLOCATE(LinCex)
       RETURN
     END IF
 
@@ -953,8 +1017,9 @@ CONTAINS
     Lstart = Nlines
     Lstop = 1
 
-    ! Number of retained lines
+    ! Number of retained lines; NLTE lines among them
     NlinesUse = Nlines
+    IF (NlteList) NlinesNlte = COUNT(BTEST(LinFlag, 4) .AND. .NOT. BTEST(LinFlag, 0))
 
     ! Calculate line index pointers in new loop over lines
     DO iline = 1, Nlines
@@ -990,10 +1055,20 @@ CONTAINS
           CALL XlineDepth(itau, XC, LinCopL(itau), LinVvgtL(itau), LinAvgtL(itau))
         END DO
 
+        ! NLTE line: net opacity and excess emissivity
+        IsNlte = BTEST(LinFlag(iline), 4)
+        IF (IsNlte) CALL XlineNlte(XC, LinNlte(iline), LinCopL, LinCexL)
+
         ! single-line opacity over the window of this line
-        !$OMP PARALLEL DO SCHEDULE(DYNAMIC, 1000) DEFAULT(SHARED) PRIVATE(iwl, LineOpacL)
+        !$OMP PARALLEL DO SCHEDULE(DYNAMIC, 1000) DEFAULT(SHARED) PRIVATE(iwl, LineOpacL, LineExcL)
         DO iwl = Ileft(iline), Iright(iline)
-          CALL LineOpacity2(Wave(iwl), iline, iwl, LinCopL, LinVvgtL, LinAvgtL, LineOpacL)
+          IF (IsNlte) THEN
+            CALL LineOpacity2(Wave(iwl), iline, iwl, LinCopL, LinVvgtL, LinAvgtL, LineOpacL, &
+                              LinCexL, LineExcL)
+            NlteExc(:,iwl) = NlteExc(:,iwl) + LineExcL
+          ELSE
+            CALL LineOpacity2(Wave(iwl), iline, iwl, LinCopL, LinVvgtL, LinAvgtL, LineOpacL)
+          END IF
           LineOpac(:,iwl) = LineOpac(:,iwl) + LineOpacL
         END DO
         !$OMP END PARALLEL DO
@@ -1066,18 +1141,31 @@ CONTAINS
             ! line opacity coefficient and Voigt function parameters
             CALL XlineDepth(itau, XC, LinCop(itau,jline), LinVvgt(itau,jline), LinAvgt(itau,jline)) 
           END DO
+
+          ! NLTE line: net opacity and excess emissivity
+          IF (BTEST(LinFlag(iline), 4)) CALL XlineNlte(XC, LinNlte(iline), LinCop(:,jline), LinCex(:,jline))
         END DO
         !$OMP END PARALLEL DO
 
       END IF
 
-      ! multi-line opacity
-      !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, LineOpacL)
-      DO iwl = iwl1, iwl2
-        CALL LineOpacity1(Wave(iwl), Lstart(iwl), Lstop(iwl), iwl, Loff, LineOpacL)
-        LineOpac(:,iwl) = LineOpac(:,iwl) + LineOpacL
-      END DO
-      !$OMP END PARALLEL DO
+      ! multi-line opacity; with NLTE excess emissivity for a list with NLTE lines
+      IF (NlteList) THEN
+        !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, LineOpacL, LineExcL)
+        DO iwl = iwl1, iwl2
+          CALL LineOpacity1N(Wave(iwl), Lstart(iwl), Lstop(iwl), iwl, Loff, LineOpacL, LineExcL)
+          LineOpac(:,iwl) = LineOpac(:,iwl) + LineOpacL
+          NlteExc(:,iwl) = NlteExc(:,iwl) + LineExcL
+        END DO
+        !$OMP END PARALLEL DO
+      ELSE
+        !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, LineOpacL)
+        DO iwl = iwl1, iwl2
+          CALL LineOpacity1(Wave(iwl), Lstart(iwl), Lstop(iwl), iwl, Loff, LineOpacL)
+          LineOpac(:,iwl) = LineOpac(:,iwl) + LineOpacL
+        END DO
+        !$OMP END PARALLEL DO
+      END IF
 
       ! exit if all wavelengths were calculated
       IF (iwl2 == Nwl) EXIT
@@ -1091,6 +1179,7 @@ CONTAINS
     DEALLOCATE(LinFlag, Wlcent, Ileft, Iright)
     DEALLOCATE(LinCop, LinVvgt, LinAvgt)
     IF (ALLOCATED(LinStr)) DEALLOCATE(LinStr)
+    IF (ALLOCATED(LinCex)) DEALLOCATE(LinCex)
 
   END SUBROUTINE LineopCalc
 
@@ -1113,7 +1202,8 @@ CONTAINS
     INTEGER, ALLOCATABLE :: idx(:)
     REAL(8) :: LinCopL(Ntau), LinVvgtL(Ntau), LinAvgtL(Ntau), LineOpacL(Ntau), MagLineOpacL(6, Ntau), &
        ContOpacL(Ntau), Wl, dW, MaxOpac, Bsplit, SplMax
-    LOGICAL :: DoLinStr
+    REAL(8) :: LinCexL(Ntau), LinNetL(Ntau), LineExcL(Ntau), MagLineExcL(3, Ntau), ScatOpacL(Ntau)
+    LOGICAL :: DoLinStr, IsNlte
     CHARACTER(256) :: Msg
     TYPE(XlineCoef) :: XC
 
@@ -1139,11 +1229,20 @@ CONTAINS
       CALL ErrStop(Msg)
     END IF
 
+    ! Partial NLTE excess emissivity array
+    IF (NlteList) THEN
+      ALLOCATE(LinCex(Ntau, NlinesStep), STAT=Ierr)
+      IF (Ierr /= 0) CALL ErrStop('MagLineopCalc: out of memory allocating NLTE line emissivity array')
+    END IF
+
     ! Initialize some of the line arrays and counters
     Wlcent = Lines%wl - Wfirst
     Ileft = 1
     Iright = Nwl
     LinFlag = 0
+
+    ! Mark lines with NLTE departure coefficients (bit 4)
+    IF (NlteList) WHERE (LinNlte > 0) LinFlag = IBSET(LinFlag, 4)
   
     ! Line-independent part of the Zeeman split; in the observer frames (Bframe 1 and 2)
     ! the field strength is Bfield(1), in the stellar frame it is the length of (Br, Bm, Bp)
@@ -1180,7 +1279,8 @@ CONTAINS
 
     ! Loop over spectral lines
     !$OMP PARALLEL DO SCHEDULE(GUIDED, 1000) DEFAULT(SHARED) &
-    !$OMP   PRIVATE(iline, iwl, idw, itau, LinCopL, LinVvgtL, LinAvgtL, LineOpacL, ContOpacL, Wl, dW, MaxOpac, SplMax, XC)
+    !$OMP   PRIVATE(iline, iwl, idw, itau, LinCopL, LinVvgtL, LinAvgtL, LineOpacL, ContOpacL, Wl, dW, MaxOpac, SplMax, XC, &
+    !$OMP           LinCexL, LinNetL, LineExcL, IsNlte, ScatOpacL)
     DO iline = 1, Nlines
 
       ! set line flag if this is a molecular line
@@ -1209,11 +1309,16 @@ CONTAINS
         CALL XlineDepth(itau, XC, LinCopL(itau), LinVvgtL(itau), LinAvgtL(itau))
       END DO
 
+      ! NLTE line: net opacity and excess emissivity
+      IsNlte = BTEST(LinFlag(iline), 4)
+      IF (IsNlte) CALL XlineNlte(XC, LinNlte(iline), LinCopL, LinCexL)
+
       ! store initial central line opacity and Voigt function parameters
       IF (iline <= NlinesStep) THEN
         LinCop(:,iline) = LinCopL
         LinVvgt(:,iline) = LinVvgtL
         LinAvgt(:,iline) = LinAvgtL
+        IF (IsNlte) LinCex(:,iline) = LinCexL
       END IF
 
       ! find lower nearest index of the wavelength array for this line central wavelength
@@ -1222,6 +1327,12 @@ CONTAINS
       ! continuum opacity at the line center
       dW = (Wlcent(iline) - Wave(iwl)) / (Wave(iwl+1) - Wave(iwl))
       ContOpacL = ContOpac(:,iwl) * (1d0 - dW) + ContOpac(:,iwl+1) * dW
+
+      ! NLTE line selected by the larger of net opacity and emissivity
+      IF (IsNlte) THEN
+        LinNetL = LinCopL
+        LinCopL = MAX(ABS(LinCopL), LinCopL + LinCexL)
+      END IF
 
       ! non-magnetic single-line central line opacity
       CALL LineOpacity2(Wlcent(iline), iline, iwl, LinCopL, LinVvgtL, LinAvgtL, LineOpacL)
@@ -1236,7 +1347,20 @@ CONTAINS
 
       ! central line strength of a retained line for the line strength list
       ELSE IF (DoLinStr) THEN
-        CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline))
+        IF (IsNlte) CALL LineOpacity2(Wlcent(iline), iline, iwl, LinNetL, LinVvgtL, LinAvgtL, LineOpacL, &
+                                      LinCexL, LineExcL)
+        IF (Scattering) THEN
+          ScatOpacL = ScatOpac(:,iwl) * (1d0 - dW) + ScatOpac(:,iwl+1) * dW
+          IF (IsNlte) THEN
+            CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), LineExcL, ScatOpacL)
+          ELSE
+            CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), ScatL=ScatOpacL)
+          END IF
+        ELSE IF (IsNlte) THEN
+          CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline), LineExcL)
+        ELSE
+          CALL LinStrCalc(Wlcent(iline) + Wfirst, LineOpacL, ContOpacL, LinStr(iline))
+        END IF
       END IF
 
       ! infinitely growing offset to determine initial boundaries for spectral line
@@ -1288,6 +1412,10 @@ CONTAINS
       LinVvgt = LinVvgt(:, idx)
       LinAvgt = LinAvgt(:, idx)
       LinSpc = LinSpc(idx)
+      IF (NlteList) THEN
+        LinNlte = LinNlte(idx)
+        LinCex = LinCex(:, idx)
+      END IF
       LinesZ = LinesZ(idx)
       Lines => LinesZ
     END IF
@@ -1299,6 +1427,7 @@ CONTAINS
       DEALLOCATE(LinFlag, Wlcent, Ileft, Iright)
       DEALLOCATE(LinCop, LinVvgt, LinAvgt)
       IF (ALLOCATED(LinStr)) DEALLOCATE(LinStr)
+      IF (ALLOCATED(LinCex)) DEALLOCATE(LinCex)
       RETURN
     END IF
 
@@ -1313,8 +1442,9 @@ CONTAINS
     Lstart = Nlines
     Lstop = 1
 
-    ! Number of retained lines
+    ! Number of retained lines; NLTE lines among them
     NlinesUse = Nlines
+    IF (NlteList) NlinesNlte = COUNT(BTEST(LinFlag, 4) .AND. .NOT. BTEST(LinFlag, 0))
 
     ! Calculate line index pointers in new loop over lines
     DO iline = 1, Nlines
@@ -1350,11 +1480,18 @@ CONTAINS
           CALL XlineDepth(itau, XC, LinCopL(itau), LinVvgtL(itau), LinAvgtL(itau))
         END DO
 
+        ! NLTE line: net opacity and excess emissivity
+        IsNlte = BTEST(LinFlag(iline), 4)
+        LinCexL = 0d0
+        IF (IsNlte) CALL XlineNlte(XC, LinNlte(iline), LinCopL, LinCexL)
+
         ! single-line Zeeman opacity profiles over the window of this line
-        !$OMP PARALLEL DO SCHEDULE(DYNAMIC, 1000) DEFAULT(SHARED) PRIVATE(iwl, MagLineOpacL)
+        !$OMP PARALLEL DO SCHEDULE(DYNAMIC, 1000) DEFAULT(SHARED) PRIVATE(iwl, MagLineOpacL, MagLineExcL)
         DO iwl = Ileft(iline), Iright(iline)
-          CALL MagLineOpacity3(Wave(iwl), iline, iwl, LinCopL, LinVvgtL, LinAvgtL, MagLineOpacL)
+          CALL MagLineOpacity3(Wave(iwl), iline, iwl, LinCopL, LinCexL, LinVvgtL, LinAvgtL, &
+                               MagLineOpacL, MagLineExcL)
           MagLineOpac(:,:,iwl) = MagLineOpac(:,:,iwl) + MagLineOpacL
+          IF (IsNlte) MagNlteExc(:,:,iwl) = MagNlteExc(:,:,iwl) + MagLineExcL
         END DO
         !$OMP END PARALLEL DO
       END DO
@@ -1426,16 +1563,20 @@ CONTAINS
             ! line opacity coefficient and Voigt function parameters
             CALL XlineDepth(itau, XC, LinCop(itau,jline), LinVvgt(itau,jline), LinAvgt(itau,jline))
           END DO
+
+          ! NLTE line: net opacity and excess emissivity
+          IF (BTEST(LinFlag(iline), 4)) CALL XlineNlte(XC, LinNlte(iline), LinCop(:,jline), LinCex(:,jline))
         END DO
         !$OMP END PARALLEL DO
 
       END IF
 
-      ! multi-line opacity
-      !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, MagLineOpacL)
+      ! multi-line opacity; with NLTE excess emissivity for a list with NLTE lines
+      !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, MagLineOpacL, MagLineExcL)
       DO iwl = iwl1, iwl2
-        CALL MagLineOpacity1(Wave(iwl), Lstart(iwl), Lstop(iwl), iwl, Loff, MagLineOpacL)
+        CALL MagLineOpacity1(Wave(iwl), Lstart(iwl), Lstop(iwl), iwl, Loff, MagLineOpacL, MagLineExcL)
         MagLineOpac(:,:,iwl) = MagLineOpac(:,:,iwl) + MagLineOpacL
+        IF (NlteList) MagNlteExc(:,:,iwl) = MagNlteExc(:,:,iwl) + MagLineExcL
       END DO
       !$OMP END PARALLEL DO
 
@@ -1451,6 +1592,7 @@ CONTAINS
     DEALLOCATE(LinFlag, Wlcent, Ileft, Iright)
     DEALLOCATE(LinCop, LinVvgt, LinAvgt)
     IF (ALLOCATED(LinStr)) DEALLOCATE(LinStr)
+    IF (ALLOCATED(LinCex)) DEALLOCATE(LinCex)
 
   END SUBROUTINE MagLineopCalc
 
@@ -1470,7 +1612,8 @@ CONTAINS
     INTEGER :: iwl, iwl1, iwl2, itau, iline, idw, NHlo(Nlines), NHup(Nlines)
     INTEGER :: ia, ib, im
     REAL(8) :: Dopl(Ntau), H1Frct(Ntau), He1Frct(Ntau), Hlam(Nlines), Xtot(Ntau), Xcnt(Ntau)
-    REAL(8) :: XneL(Ntau), TL(Ntau), invRhoL(Ntau)
+    REAL(8) :: XneL(Ntau), TL(Ntau), invRhoL(Ntau), Xexc(Ntau), Xsct(Ntau)
+    REAL(8), ALLOCATABLE :: Blo(:,:), Bup(:,:)
     REAL(8) :: dW, Wl, Wlprev, MaxOpac
     REAL(8), PARAMETER :: Clight = Vc * 1d13, Amassh = 1.00794D0
 
@@ -1503,8 +1646,23 @@ CONTAINS
     END IF
 
     ! Initialise hydrogen level data and precompute all line-, depth- and 
-    ! (line,depth)-dependent quantities used by Hbop
-    CALL HbopInit(Nlines, NHlo, NHup, Hlam, Ntau, H1Frct, He1Frct, XneL, TL, Dopl)
+    ! (line,depth)-dependent quantities used by Hbop; NLTE departure coefficients
+    ! of the line levels (1 for lines without them)
+    IF (NlteList) THEN
+      ALLOCATE(Blo(Ntau,Nlines), Bup(Ntau,Nlines))
+      Blo = 1d0
+      Bup = 1d0
+      DO iline = 1, Nlines
+        IF (LinNlte(iline) == 0) CYCLE
+        Blo(:,iline) = NlteB(:,NlteLlo(LinNlte(iline)))
+        Bup(:,iline) = NlteB(:,NlteLup(LinNlte(iline)))
+      END DO
+      CALL HbopInit(Nlines, NHlo, NHup, Hlam, Ntau, H1Frct, He1Frct, XneL, TL, Dopl, Blo, Bup)
+      DEALLOCATE(Blo, Bup)
+      NlinesNlte = COUNT(LinNlte > 0)
+    ELSE
+      CALL HbopInit(Nlines, NHlo, NHup, Hlam, Ntau, H1Frct, He1Frct, XneL, TL, Dopl)
+    END IF
 
     ! For Nlines > 0 compute both BF and BB opacity
     IF (Nlines > 0) THEN
@@ -1521,17 +1679,31 @@ CONTAINS
         LinFlag = 0
         LinSpc = Ix%H1
         Wlcent = Hlam - Wfirst
+        IF (NlteList) WHERE (LinNlte > 0) LinFlag = IBSET(LinFlag, 4)
       END IF
 
       ! Loop over spectral lines
       !$OMP PARALLEL DO DEFAULT(SHARED) &
-      !$OMP   PRIVATE(iline, idw, itau, dW, Wl, Wlprev, ia, ib, im, MaxOpac, Xtot, Xcnt)
+      !$OMP   PRIVATE(iline, idw, itau, dW, Wl, Wlprev, ia, ib, im, MaxOpac, Xtot, Xcnt, Xexc, Xsct)
       DO iline = 1, Nlines
 
-        ! central line strength for this H line; Xtot=LineOpacL, Xcnt=ContOpacL
+        ! central line strength for this H line; Xtot=LineOpacL, Xcnt=ContOpacL, Xexc=LineExcL
         IF (OutFlags(1) >= 1) THEN
-          CALL HLineOpacity1(iline, invRhoL, Xtot, Xcnt)
-          CALL LinStrCalc(Hlam(iline), Xtot, Xcnt, LinStr(iline))
+          IF (Scattering) THEN
+            CALL HLineOpacity1(iline, invRhoL, Xtot, Xcnt, Xexc, Xsct)
+            IF (BTEST(LinFlag(iline), 4)) THEN
+              CALL LinStrCalc(Hlam(iline), Xtot, Xcnt, LinStr(iline), Xexc, Xsct)
+            ELSE
+              CALL LinStrCalc(Hlam(iline), Xtot, Xcnt, LinStr(iline), ScatL=Xsct)
+            END IF
+          ELSE
+            CALL HLineOpacity1(iline, invRhoL, Xtot, Xcnt, Xexc)
+            IF (BTEST(LinFlag(iline), 4)) THEN
+              CALL LinStrCalc(Hlam(iline), Xtot, Xcnt, LinStr(iline), Xexc)
+            ELSE
+              CALL LinStrCalc(Hlam(iline), Xtot, Xcnt, LinStr(iline))
+            END IF
+          END IF
         END IF
 
         ! blue wing
@@ -1661,17 +1833,20 @@ CONTAINS
       DEALLOCATE(Ileft, Iright)
       
       ! loop over wavelengths; Hbop returns the opacity at all depths at once
-      !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, itau, Xtot, Xcnt)
+      !$OMP PARALLEL DO SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(iwl, itau, Xtot, Xcnt, Xexc)
       DO iwl = 1, Nwl
 
         ! H lines Lstart(iwl) to Lstop(iwl) are used at this wavelength
-        CALL Hbop(Wave(iwl) + Wfirst, Lstart(iwl), Lstop(iwl), Xtot, Xcnt)
+        CALL Hbop(Wave(iwl) + Wfirst, Lstart(iwl), Lstop(iwl), Xtot, Xcnt, Xexc)
 
         ! add BF and BB opacity contributions
         DO itau = 1, Ntau
           LineOpac(itau,iwl) = LineOpac(itau,iwl) + (Xtot(itau) - Xcnt(itau)) * invRhoL(itau)
           ContOpac(itau,iwl) = ContOpac(itau,iwl) + Xcnt(itau) * invRhoL(itau)
         END DO
+
+        ! NLTE excess emissivity of the H lines
+        IF (NlteList) NlteExc(:,iwl) = NlteExc(:,iwl) + Xexc * invRhoL
 
       END DO
       !$OMP END PARALLEL DO
@@ -1706,8 +1881,8 @@ CONTAINS
 
   END SUBROUTINE HLineopCalc
 
-  ! Hydrogen and continuum line opacity at the center of H line iline
-  SUBROUTINE HLineOpacity1(iline, invRho, LineOpacL, ContOpacL)
+  ! Hydrogen and continuum line opacity and NLTE excess emissivity at the center of H line iline
+  SUBROUTINE HLineOpacity1(iline, invRho, LineOpacL, ContOpacL, LineExcL, ScatOpacL)
 
     USE HydrOpac
     USE Config
@@ -1719,18 +1894,21 @@ CONTAINS
     INTEGER :: iwl
     REAL(8), INTENT(IN) :: invRho(Ntau)
     REAL(8), INTENT(OUT) :: LineOpacL(Ntau), ContOpacL(Ntau)
-    REAL(8) :: ww, Xtot(Ntau), Xcnt(Ntau)
+    REAL(8), INTENT(OUT), OPTIONAL :: LineExcL(Ntau), ScatOpacL(Ntau)
+    REAL(8) :: ww, Xtot(Ntau), Xcnt(Ntau), Xexc(Ntau)
 
     ! index of wavelength grid to the left of Wl
     iwl = WaveIdx(HbWaveh(iline) - Wfirst)
     ww = ((HbWaveh(iline) - Wfirst) - Wave(iwl)) / (Wave(iwl+1) - Wave(iwl))
 
     ! opacities for this line at all depths from Hbop
-    CALL Hbop(HbWaveh(iline), iline, iline, Xtot, Xcnt)
+    CALL Hbop(HbWaveh(iline), iline, iline, Xtot, Xcnt, Xexc)
 
-    ! convert to standard line and continuum opacity
+    ! convert to standard line and continuum opacity and excess emissivity
     LineOpacL = (Xtot - Xcnt) * invRho
+    IF (PRESENT(LineExcL)) LineExcL = Xexc * invRho
     ContOpacL = ContOpac(:,iwl) * (1d0 - ww) + ContOpac(:,iwl+1) * ww + Xcnt * invRho
+    IF (PRESENT(ScatOpacL)) ScatOpacL = ScatOpac(:,iwl) * (1d0 - ww) + ScatOpac(:,iwl+1) * ww
  
   END SUBROUTINE HLineOpacity1
 
@@ -1747,21 +1925,22 @@ CONTAINS
     INTEGER :: itau, iwl
     REAL(8), INTENT(IN) :: Wl, invRho(Ntau)
     REAL(8), INTENT(OUT) :: MaxOpac
-    REAL(8) :: ww, Xtot(Ntau), Xcnt(Ntau), Xline, Xcont
+    REAL(8) :: ww, Xtot(Ntau), Xcnt(Ntau), Xexc(Ntau), Xline, Xcont
 
     ! index of wavelength grid to the left of Wl
     iwl = WaveIdx(Wl - Wfirst)
     ww = ((Wl - Wfirst) - Wave(iwl)) / (Wave(iwl+1) - Wave(iwl))
 
-    ! opacity of this line at all depths
-    CALL Hbop(Wl, iline, iline, Xtot, Xcnt)
+    ! opacity and NLTE excess emissivity of this line at all depths
+    CALL Hbop(Wl, iline, iline, Xtot, Xcnt, Xexc)
 
-    ! loop over depths
+    ! loop over depths; NLTE line selected by the larger of net opacity and emissivity
     MaxOpac = 0d0
     DO itau = 1, Ntau
-      XLine = (Xtot(itau) - Xcnt(itau)) * invRho(itau)
-      XCont = ContOpac(itau,iwl) * (1d0 - ww) + ContOpac(itau,iwl+1) * ww + Xcnt(itau) * invRho(itau)
-      MaxOpac = MAX(Xline/Xcont, MaxOpac)
+      Xline = (Xtot(itau) - Xcnt(itau)) * invRho(itau)
+      Xline = MAX(ABS(Xline), Xline + Xexc(itau) * invRho(itau))
+      Xcont = ContOpac(itau,iwl) * (1d0 - ww) + ContOpac(itau,iwl+1) * ww + Xcnt(itau) * invRho(itau)
+      MaxOpac = MAX(Xline / Xcont, MaxOpac)
     END DO
 
   END SUBROUTINE MaxHOpac
@@ -1769,37 +1948,60 @@ CONTAINS
   ! Central line depth: 1 - I(line)/I(continuum) at the line center, computed from the given central 
   ! line and continuum absorption coefficient arrays. For a single mu angle the emergent intensities 
   ! at that angle are used directly. For several mu angles both intensities are disk-integrated using 
-  ! the flux weights Wmu of the disk-integration quadrature (set by ReadInputFile). No Vsini, Vmacro 
-  ! or Gaussian broadening is applied.
-  SUBROUTINE LinStrCalc(Wl, LineOpacL, ContOpacL, LinStrL)
+  ! the flux weights Wmu of the disk-integration quadrature (set by ReadInputFile).
+  SUBROUTINE LinStrCalc(Wl, LineOpacL, ContOpacL, LinStrL, LineExcL, ScatL)
 
-    USE Solver, ONLY: LocPrfPP, LocPrfSph
-    USE Constants
+    USE Solver, ONLY: LocPrfPP, LocPrfSph, ScatJ
     USE Config
     USE AtmosData
 
-    REAL(8), INTENT(IN) :: Wl                    ! central wavelength [Ang]
-    REAL(8), INTENT(IN) :: LineOpacL(Ntau)       ! line absorption coefficient at the line center
-    REAL(8), INTENT(IN) :: ContOpacL(Ntau)       ! continuum absorption coefficient at the line center
-    REAL(4), INTENT(OUT) :: LinStrL              ! central line depth
+    REAL(8), INTENT(IN) :: Wl                         ! central wavelength [Ang]
+    REAL(8), INTENT(IN) :: LineOpacL(Ntau)            ! line absorption coefficient at the line center
+    REAL(8), INTENT(IN) :: ContOpacL(Ntau)            ! continuum absorption coefficient at the line center
+    REAL(4), INTENT(OUT) :: LinStrL                   ! central line depth
+    REAL(8), INTENT(IN), OPTIONAL :: LineExcL(Ntau)   ! NLTE excess line emissivity at the line center
+    REAL(8), INTENT(IN), OPTIONAL :: ScatL(Ntau)      ! scattering part of the continuum opacity
 
-    ! hc/k for wavelength in Angstrom [Ang K]
-    REAL(8), PARAMETER :: PlkC1 = Hc * Vc * 1d13 / Kbolt
     INTEGER :: i
-    REAL(8) :: Src(Ntau), IntL(Nmu), IntC(Nmu), C1, C2, FlxL, FlxC
+    REAL(8) :: Src(Ntau), SrcL(Ntau), Xki(Ntau), IntL(Nmu), IntC(Nmu), FlxL, FlxC
+    REAL(8) :: SrcC(Ntau), Omg(Ntau), Qth(Ntau), Jsc(Ntau), Rhox(Ntau)
 
     ! Planck source function at the line-center wavelength
-    C1 = PlkC1 / Wl
-    C2 = EXP(50.7649141D0 - 5.D0 * LOG(Wl))
-    Src = C2 / (EXP(C1 / Atmos%T) - 1.D0)
+    CALL PlanckB(Wl, Atmos%T, Src)
+
+    ! line+continuum opacity and source function; NLTE line with the total opacity
+    ! floored at NlteOpacMin times the continuum
+    IF (PRESENT(LineExcL)) THEN
+      Xki = MAX(ContOpacL + LineOpacL, NlteOpacMin * ContOpacL)
+      SrcL = Src * ((ContOpacL + LineOpacL + LineExcL) / Xki)
+    ELSE
+      Xki = ContOpacL + LineOpacL
+      SrcL = Src
+    END IF
+
+    ! continuum and line source functions with coherent continuum scattering
+    SrcC = Src
+    IF (PRESENT(ScatL)) THEN
+      Omg = ScatL / ContOpacL
+      IF (MAXVAL(Omg) >= ScatMin) THEN
+        Qth = SrcC - Omg * Src
+        CALL ScatJ(ContOpacL, Omg, Qth, Src, Jsc)
+        SrcC = Qth + Omg * Jsc
+        Omg = MIN(ScatL / Xki, 1d0)
+        Qth = SrcL - Omg * Src
+        CALL ScatJ(Xki, Omg, Qth, Src, Jsc)
+        SrcL = Qth + Omg * Jsc
+      END IF
+    END IF
 
     ! emergent continuum and line+continuum intensities at all mu angles
     IF (Radius <= 0d0) THEN
-      CALL LocPrfPP(IntC, Xmu, Nmu, ContOpacL, Src, Atmos%Rhox, Ntau)
-      CALL LocPrfPP(IntL, Xmu, Nmu, ContOpacL + LineOpacL, Src, Atmos%Rhox, Ntau)
+      Rhox = Atmos%Rhox
+      CALL LocPrfPP(IntC, Xmu, Nmu, ContOpacL, SrcC, Rhox, Ntau)
+      CALL LocPrfPP(IntL, Xmu, Nmu, Xki, SrcL, Rhox, Ntau)
     ELSE
-      CALL LocPrfSph(IntC, ContOpacL, Src)
-      CALL LocPrfSph(IntL, ContOpacL + LineOpacL, Src)
+      CALL LocPrfSph(IntC, ContOpacL, SrcC)
+      CALL LocPrfSph(IntL, Xki, SrcL)
     END IF
 
     ! single angle: depth at this angle
@@ -1821,39 +2023,70 @@ CONTAINS
 
   END SUBROUTINE LinStrCalc
 
+  ! No line absorption and no NLTE excess emissivity at wavelength iwl
+  LOGICAL FUNCTION LineFree(iwl)
+
+    USE SpecData
+
+    INTEGER, INTENT(IN) :: iwl
+
+    LineFree = ALL(LineOpac(:,iwl) == 0d0)
+    IF (LineFree .AND. ALLOCATED(MagLineOpac)) LineFree = ALL(MagLineOpac(1:3,:,iwl) == 0d0)
+    IF (LineFree .AND. ALLOCATED(NlteExc)) LineFree = ALL(NlteExc(:,iwl) == 0d0)
+    IF (LineFree .AND. ALLOCATED(MagNlteExc)) LineFree = ALL(MagNlteExc(:,:,iwl) == 0d0)
+
+  END FUNCTION LineFree
+
+  ! Planck function at wavelength Wl [Angstrom] for the temperatures T [K], SME normalisation
+  PURE SUBROUTINE PlanckB(Wl, T, B)
+
+    USE Constants, ONLY: Hc, Vc, Kbolt
+
+    REAL(8), INTENT(IN) :: Wl, T(:)
+    REAL(8), INTENT(OUT) :: B(:)
+    REAL(8) :: C1, C2
+    REAL(8), PARAMETER :: PlkC1 = Hc * Vc * 1d13 / Kbolt     ! hc/k [Angstrom K]
+    REAL(8), PARAMETER :: PlkC2 = 50.7649141d0               ! ln of the Planck prefactor (SME)
+
+    C1 = PlkC1 / Wl
+    C2 = EXP(PlkC2 - 5d0 * LOG(Wl))
+    B = C2 / (EXP(C1 / T) - 1d0)
+
+  END SUBROUTINE PlanckB
+
   ! Radiative transfer calculation
   SUBROUTINE RadTranCalc
 
     USE Config
-    USE Constants, ONLY: Hc, Vc, Kbolt
     USE AtmosData
     USE SpecData
     USE Solver
 
     IMPLICIT NONE
 
-    ! hc/k for wavelength in Angstrom [Ang K]
-    REAL(8), PARAMETER :: PlkC1 = Hc * Vc * 1d13 / Kbolt
-    REAL(8) :: T(Ntau), Rhox(Ntau), Src(Ntau), Xki(Ntau), C1, C2
+    REAL(8) :: T(Ntau), Rhox(Ntau), Src(Ntau), Xki(Ntau), Xex(Ntau)
+    REAL(8) :: Omg(Ntau), Qth(Ntau), Jsc(Ntau), Ssc(Ntau)
     INTEGER :: iwl
+    LOGICAL :: NlteOn, Act
   
     ! Allocate arrays for continuum and line spectra
     ALLOCATE(SpC(Nmu,Nwl), SpL(Nmu,Nwl))
+
+    ! NLTE source function needed
+    NlteOn = ALLOCATED(NlteExc)
   
     ! Temperature and Rhox arrays
     T = Atmos%T
     Rhox = Atmos%Rhox
   
     ! Loop over wavelengths for plane-parallel case
-    IF (Radius <= 0d0) THEN
+    IF (Radius <= 0d0 .AND. .NOT. Scattering) THEN
 
-      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, C1, C2, Src, Xki)
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Xex)
       DO iwl = 1, Nwl
 
         ! source function at this wavelength
-        C1 = PlkC1 / (Wave(iwl) + Wfirst)
-        C2 = EXP(50.7649141D0 - 5.D0 * LOG(Wave(iwl) + Wfirst))
-        Src = C2 / (EXP(C1 / T) - 1.D0)
+        CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
 
         ! continuum opacity for this wavelength
         Xki = ContOpac(:,iwl)
@@ -1864,22 +2097,74 @@ CONTAINS
         ! continuum+line opacity for this wavelength
         Xki = ContOpac(:,iwl) + LineOpac(:,iwl)
 
+        ! NLTE source function; total opacity floored at NlteOpacMin times the continuum
+        IF (NlteOn) THEN
+          Xex = Xki + NlteExc(:,iwl)
+          Xki = MAX(Xki, NlteOpacMin * ContOpac(:,iwl))
+          Src = Src * (Xex / Xki)
+        END IF
+
         ! line spectrum
         CALL LocPrfPP(SpL(:,iwl), Xmu, Nmu, Xki, Src, Rhox, Ntau)
 
       END DO
       !$OMP END PARALLEL DO
 
-    ! Loop over wavelengths for spherical case
-    ELSE
+    ! Loop over wavelengths for plane-parallel case with continuum scattering
+    ELSE IF (Radius <= 0d0) THEN
 
-      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, C1, C2, Src, Xki)
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Xex, Omg, Qth, Jsc, Ssc, Act)
       DO iwl = 1, Nwl
 
         ! source function at this wavelength
-        C1 = PlkC1 / (Wave(iwl) + Wfirst)
-        C2 = EXP(50.7649141D0 - 5.D0 * LOG(Wave(iwl) + Wfirst))
-        Src = C2 / (EXP(C1 / T) - 1.D0)
+        CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
+
+        ! continuum opacity and scattering albedo for this wavelength
+        Xki = ContOpac(:,iwl)
+        Omg = ScatOpac(:,iwl) / Xki
+        Act = MAXVAL(Omg) >= ScatMin
+
+        ! continuum spectrum with the scattering source
+        Ssc = Src
+        IF (Act) THEN
+          Qth = Ssc - Omg * Src
+          CALL ScatJPP(Rhox, Xki, Omg, Qth, Src, Ntau, Jsc)
+          Ssc = Qth + Omg * Jsc
+        END IF
+        CALL LocPrfPP(SpC(:,iwl), Xmu, Nmu, Xki, Ssc, Rhox, Ntau)
+
+        ! continuum+line opacity for this wavelength
+        Xki = ContOpac(:,iwl) + LineOpac(:,iwl)
+        Ssc = Src
+
+        ! NLTE source function; total opacity floored at NlteOpacMin times the continuum
+        IF (NlteOn) THEN
+          Xex = Xki + NlteExc(:,iwl)
+          Xki = MAX(Xki, NlteOpacMin * ContOpac(:,iwl))
+          Ssc = Src * (Xex / Xki)
+        END IF
+
+        ! line spectrum with the scattering source; continuum J reused without line opacity and
+        ! NLTE excess
+        IF (Act) THEN
+          Omg = MIN(ScatOpac(:,iwl) / Xki, 1d0)
+          Qth = Ssc - Omg * Src
+          IF (.NOT. LineFree(iwl)) CALL ScatJPP(Rhox, Xki, Omg, Qth, Src, Ntau, Jsc)
+          Ssc = Qth + Omg * Jsc
+        END IF
+        CALL LocPrfPP(SpL(:,iwl), Xmu, Nmu, Xki, Ssc, Rhox, Ntau)
+
+      END DO
+      !$OMP END PARALLEL DO
+
+    ! Loop over wavelengths for spherical case
+    ELSE IF (.NOT. Scattering) THEN
+
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Xex)
+      DO iwl = 1, Nwl
+
+        ! source function at this wavelength
+        CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
 
         ! continuum opacity for this wavelength
         Xki = ContOpac(:,iwl)
@@ -1890,8 +2175,62 @@ CONTAINS
         ! continuum+line opacity for this wavelength
         Xki = ContOpac(:,iwl) + LineOpac(:,iwl)
 
+        ! NLTE source function; total opacity floored at NlteOpacMin times the continuum
+        IF (NlteOn) THEN
+          Xex = Xki + NlteExc(:,iwl)
+          Xki = MAX(Xki, NlteOpacMin * ContOpac(:,iwl))
+          Src = Src * (Xex / Xki)
+        END IF
+
         ! line spectrum
         CALL LocPrfSph(SpL(:,iwl), Xki, Src)
+
+      END DO
+      !$OMP END PARALLEL DO
+
+    ! Loop over wavelengths for spherical case with continuum scattering
+    ELSE
+
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Xex, Omg, Qth, Jsc, Ssc, Act)
+      DO iwl = 1, Nwl
+
+        ! source function at this wavelength
+        CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
+
+        ! continuum opacity and scattering albedo for this wavelength
+        Xki = ContOpac(:,iwl)
+        Omg = ScatOpac(:,iwl) / Xki
+        Act = MAXVAL(Omg) >= ScatMin
+
+        ! continuum spectrum with the scattering source
+        Ssc = Src
+        IF (Act) THEN
+          Qth = Ssc - Omg * Src
+          CALL ScatJSph(Xki, Omg, Qth, Src, Jsc)
+          Ssc = Qth + Omg * Jsc
+        END IF
+        CALL LocPrfSph(SpC(:,iwl), Xki, Ssc)
+
+        ! continuum+line opacity for this wavelength
+        Xki = ContOpac(:,iwl) + LineOpac(:,iwl)
+        Ssc = Src
+
+        ! NLTE source function; total opacity floored at NlteOpacMin times the continuum
+        IF (NlteOn) THEN
+          Xex = Xki + NlteExc(:,iwl)
+          Xki = MAX(Xki, NlteOpacMin * ContOpac(:,iwl))
+          Ssc = Src * (Xex / Xki)
+        END IF
+
+        ! line spectrum with the scattering source; continuum J reused without line opacity and
+        ! NLTE excess
+        IF (Act) THEN
+          Omg = MIN(ScatOpac(:,iwl) / Xki, 1d0)
+          Qth = Ssc - Omg * Src
+          IF (.NOT. LineFree(iwl)) CALL ScatJSph(Xki, Omg, Qth, Src, Jsc)
+          Ssc = Qth + Omg * Jsc
+        END IF
+        CALL LocPrfSph(SpL(:,iwl), Xki, Ssc)
 
       END DO
       !$OMP END PARALLEL DO
@@ -1900,20 +2239,55 @@ CONTAINS
 
   END SUBROUTINE RadTranCalc
 
+  ! Mean intensity of continuum scattering for the polarised transfer at wavelength iwl: scalar
+  ! solution with the direction-averaged Zeeman absorption (pi + blue + red)/3 and NLTE excess
+  SUBROUTINE MagScatJ(iwl, Src, Jsc)
+
+    USE Solver, ONLY: ScatJ
+    USE Config, ONLY: NlteOpacMin
+    USE AtmosData
+    USE SpecData
+
+    INTEGER, INTENT(IN) :: iwl
+    REAL(8), INTENT(IN) :: Src(Ntau)
+    REAL(8), INTENT(OUT) :: Jsc(Ntau)
+    REAL(8) :: Xki(Ntau), Xex(Ntau), Omg(Ntau), Qth(Ntau)
+
+    ! total absorption averaged over directions
+    Xki = ContOpac(:,iwl) + LineOpac(:,iwl) + &
+          (MagLineOpac(1,:,iwl) + MagLineOpac(2,:,iwl) + MagLineOpac(3,:,iwl)) / 3d0
+    Qth = Src
+
+    ! NLTE excess emissivity; total absorption floored at NlteOpacMin times the continuum
+    IF (ALLOCATED(NlteExc) .OR. ALLOCATED(MagNlteExc)) THEN
+      Xex = Xki
+      IF (ALLOCATED(NlteExc)) Xex = Xex + NlteExc(:,iwl)
+      IF (ALLOCATED(MagNlteExc)) &
+        Xex = Xex + (MagNlteExc(1,:,iwl) + MagNlteExc(2,:,iwl) + MagNlteExc(3,:,iwl)) / 3d0
+      Xki = MAX(Xki, NlteOpacMin * ContOpac(:,iwl))
+      Qth = Src * (Xex / Xki)
+    END IF
+
+    ! thermal part and the scattering solution
+    Omg = MIN(ScatOpac(:,iwl) / Xki, 1d0)
+    Qth = Qth - Omg * Src
+    CALL ScatJ(Xki, Omg, Qth, Src, Jsc)
+
+  END SUBROUTINE MagScatJ
+
   ! Polarised radiative transfer: emergent Stokes I,Q,U,V spectra for the magnetic case
   SUBROUTINE MagRadTranCalc
 
     USE Config
-    USE Constants, ONLY: d2r, Hc, Vc, Kbolt
+    USE Constants, ONLY: d2r
     USE AtmosData
     USE SpecData
     USE Solver
 
     IMPLICIT NONE
 
-    ! hc/k for wavelength in Angstrom [Ang K]
-    REAL(8), PARAMETER :: PlkC1 = Hc * Vc * 1d13 / Kbolt
-    REAL(8) :: T(Ntau), Rhox(Ntau), Src(Ntau), C1, C2
+    REAL(8) :: T(Ntau), Rhox(Ntau), Src(Ntau)
+    REAL(8) :: Xki(Ntau), Omg(Ntau), Qth(Ntau), Jsc(Ntau), Ssc(Ntau)
     REAL(8) :: Fldmod, Coslon, Sinlon, Bx, By, Bz, Bt, Sphi, Cgam, Spsi, Cpsi
     REAL(8) :: SPhi2(Nmu), CPhi2(Nmu), CPhi(Nmu), S2Psi(Nmu), C2Psi(Nmu)
     REAL(8), ALLOCATABLE :: SPhi2S(:,:), CPhi2S(:,:), CPhiS(:,:), S2PsiS(:,:), C2PsiS(:,:)
@@ -1994,22 +2368,51 @@ CONTAINS
       END IF
 
       ! Loop over wavelengths
-      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, C1, C2, Src)
-      DO iwl = 1, Nwl
+      IF (.NOT. Scattering) THEN
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src)
+        DO iwl = 1, Nwl
 
-        ! source function at this wavelength (Planck)
-        C1 = PlkC1 / (Wave(iwl) + Wfirst)
-        C2 = EXP(50.7649141D0 - 5.D0 * LOG(Wave(iwl) + Wfirst))
-        Src = C2 / (EXP(C1 / T) - 1.D0)
+          ! source function at this wavelength (Planck)
+          CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
 
-        ! continuum intensity (unpolarized)
-        CALL LocPrfPP(SpC(:, iwl), Xmu, Nmu, ContOpac(:, iwl), Src, Rhox, Ntau)
+          ! continuum intensity (unpolarized)
+          CALL LocPrfPP(SpC(:, iwl), Xmu, Nmu, ContOpac(:, iwl), Src, Rhox, Ntau)
 
-        ! emergent Stokes vector (line + continuum)
-        CALL StokesPrfPP(iwl, Src, Rhox, SPhi2, CPhi2, CPhi, S2Psi, C2Psi, SpZ(:, :, iwl))
+          ! emergent Stokes vector (line + continuum)
+          CALL StokesPrfPP(iwl, Src, Rhox, SPhi2, CPhi2, CPhi, S2Psi, C2Psi, SpZ(:, :, iwl))
 
-      END DO
-      !$OMP END PARALLEL DO
+        END DO
+        !$OMP END PARALLEL DO
+
+      ! Loop over wavelengths with continuum scattering
+      ELSE
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Omg, Qth, Jsc, Ssc)
+        DO iwl = 1, Nwl
+
+          ! source function at this wavelength (Planck)
+          CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
+
+          ! continuum opacity and scattering albedo for this wavelength
+          Xki = ContOpac(:, iwl)
+          Omg = ScatOpac(:, iwl) / Xki
+
+          ! continuum intensity and emergent Stokes vector with the scattering source; continuum J
+          ! reused without line opacity and NLTE excess
+          IF (MAXVAL(Omg) >= ScatMin) THEN
+            Qth = Src - Omg * Src
+            CALL ScatJPP(Rhox, Xki, Omg, Qth, Src, Ntau, Jsc)
+            Ssc = Qth + Omg * Jsc
+            CALL LocPrfPP(SpC(:, iwl), Xmu, Nmu, Xki, Ssc, Rhox, Ntau)
+            IF (.NOT. LineFree(iwl)) CALL MagScatJ(iwl, Src, Jsc)
+            CALL StokesPrfPP(iwl, Src, Rhox, SPhi2, CPhi2, CPhi, S2Psi, C2Psi, SpZ(:, :, iwl), Jsc)
+          ELSE
+            CALL LocPrfPP(SpC(:, iwl), Xmu, Nmu, Xki, Src, Rhox, Ntau)
+            CALL StokesPrfPP(iwl, Src, Rhox, SPhi2, CPhi2, CPhi, S2Psi, C2Psi, SpZ(:, :, iwl))
+          END IF
+
+        END DO
+        !$OMP END PARALLEL DO
+      END IF
 
     ! Spherical case: the field projection angles vary along the curved rays, where the
     ! local radial direction rotates relative to the line of sight; the polarised
@@ -2089,22 +2492,51 @@ CONTAINS
       END IF
 
       ! Loop over wavelengths
-      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, C1, C2, Src)
-      DO iwl = 1, Nwl
+      IF (.NOT. Scattering) THEN
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src)
+        DO iwl = 1, Nwl
 
-        ! source function at this wavelength (Planck)
-        C1 = PlkC1 / (Wave(iwl) + Wfirst)
-        C2 = EXP(50.7649141D0 - 5.D0 * LOG(Wave(iwl) + Wfirst))
-        Src = C2 / (EXP(C1 / T) - 1.D0)
+          ! source function at this wavelength (Planck)
+          CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
 
-        ! continuum intensity (unpolarized)
-        CALL LocPrfSph(SpC(:, iwl), ContOpac(:, iwl), Src)
+          ! continuum intensity (unpolarized)
+          CALL LocPrfSph(SpC(:, iwl), ContOpac(:, iwl), Src)
 
-        ! emergent Stokes vector (line + continuum)
-        CALL StokesPrfSph(iwl, Src, SPhi2S, CPhi2S, CPhiS, S2PsiS, C2PsiS, SpZ(:, :, iwl))
+          ! emergent Stokes vector (line + continuum)
+          CALL StokesPrfSph(iwl, Src, SPhi2S, CPhi2S, CPhiS, S2PsiS, C2PsiS, SpZ(:, :, iwl))
 
-      END DO
-      !$OMP END PARALLEL DO
+        END DO
+        !$OMP END PARALLEL DO
+
+      ! Loop over wavelengths with continuum scattering
+      ELSE
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iwl, Src, Xki, Omg, Qth, Jsc, Ssc)
+        DO iwl = 1, Nwl
+
+          ! source function at this wavelength (Planck)
+          CALL PlanckB(Wave(iwl) + Wfirst, T, Src)
+
+          ! continuum opacity and scattering albedo for this wavelength
+          Xki = ContOpac(:, iwl)
+          Omg = ScatOpac(:, iwl) / Xki
+
+          ! continuum intensity and emergent Stokes vector with the scattering source; continuum J
+          ! reused without line opacity and NLTE excess
+          IF (MAXVAL(Omg) >= ScatMin) THEN
+            Qth = Src - Omg * Src
+            CALL ScatJSph(Xki, Omg, Qth, Src, Jsc)
+            Ssc = Qth + Omg * Jsc
+            CALL LocPrfSph(SpC(:, iwl), Xki, Ssc)
+            IF (.NOT. LineFree(iwl)) CALL MagScatJ(iwl, Src, Jsc)
+            CALL StokesPrfSph(iwl, Src, SPhi2S, CPhi2S, CPhiS, S2PsiS, C2PsiS, SpZ(:, :, iwl), Jsc)
+          ELSE
+            CALL LocPrfSph(SpC(:, iwl), Xki, Src)
+            CALL StokesPrfSph(iwl, Src, SPhi2S, CPhi2S, CPhiS, S2PsiS, C2PsiS, SpZ(:, :, iwl))
+          END IF
+
+        END DO
+        !$OMP END PARALLEL DO
+      END IF
 
     END IF
 

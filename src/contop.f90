@@ -3,8 +3,8 @@
 ! This file is part of FastSpec, a fast stellar spectrum synthesis code developed by
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
-! contop.f90: continuum opacity. The total continuum opacity is assembled by Xcont from the
-! following subroutines, switched on and off individually with the Ifop flags:
+! contop.f90: continuum opacity. The total continuum opacity and, optionally, the coherent 
+! scattering are assembled by Xcont from the following subroutines:
 !
 !   HOP      H I bound-free and free-free
 !   H2PLOP   H2+ bound-free and free-free
@@ -264,10 +264,11 @@ MODULE Contop
 
   CONTAINS
   
-  SUBROUTINE Xcont(Wlcont, Copac)
+  SUBROUTINE Xcont(Wlcont, Copac, Sopac)
   
     REAL(8), INTENT(IN) :: Wlcont
     REAL(8), INTENT(OUT) :: Copac(Ntau)
+    REAL(8), INTENT(OUT), OPTIONAL :: Sopac(Ntau)
     REAL(8), DIMENSION(Ntau) :: Ahyd, Ah2p, Ahmin, Ahe1, Ahe2, &
       Ahemin, Acool, Aluke, Ahot, SigH, SigHe, SigEl, SigHmol
     
@@ -310,6 +311,9 @@ MODULE Contop
     ! Add all opacity contributors
     Copac = Ahyd + Ah2p + Ahmin + Ahe1 + Ahe2 + Ahemin + Acool + Aluke + Ahot
     Copac = Copac + SigH + SigHe + SigEl + SigHmol
+
+    ! coherent scattering part
+    IF (PRESENT(Sopac)) Sopac = SigH + SigHe + SigEl + SigHmol
     
   END SUBROUTINE Xcont
 

@@ -1,0 +1,25 @@
+#######################################################################################
+# Synthesis of solar spectrum around Na D lines including NLTE departure coefficients
+#######################################################################################
+
+# starting wavelength, ending wavelength, step size in km/s, ln(lambda) sampling
+wave=5850, 5950, 0.3, 1
+
+# output files: save disk-integrated flux
+save=0, 0, 0, 0, 1
+
+# line lists
+lines=
+#
+# atomic lines from VALD and interpolated departure coefficients 
+-1 ../lines/VALD_all_500-600.zh5 ../lines/VALD_all_500-600_nlte_Na.h5
+
+# Interpolated model atmosphere corresponding to the interpolation target
+# of the NLTE departure coefficients in the VALD_all_500-600_nlte_Na.h5 file
+model=../models/t5500g4.30v1z0.0_interp.krz
+
+# calculate intensity at 7 mu angles
+mus=7
+
+# convolve with vsini=1.9 km/s, vmac=3.0 km/s, resolving power R=120000
+convol=1.9, 3.0, 120000

@@ -1,22 +1,37 @@
 # FastSpec
 
 [FastSpec](https://doi.org/10.1051/0004-6361/202662504) is a fast and versatile stellar spectrum synthesis code, written in modern Fortran and designed for both raw computational speed and broad astrophysical applicability.
-Working in local thermodynamic equilibrium (LTE), it computes emergent intensity and flux spectra from 1D stellar model atmospheres, and can solve the full polarised radiative transfer problem, yielding all four Stokes parameters (I, Q, U, V) in the presence of a magnetic field.
+It computes emergent intensity and flux spectra from 1D model atmospheres of stars across essentially the entire Hertzsprung-Russell diagram, from cool M dwarfs to hot B-type stars.
+Spectral lines are treated in local thermodynamic equilibrium (LTE) or, with precomputed departure coefficients, in non-LTE, and in the presence of a magnetic field the code solves the full polarised radiative transfer problem for all four Stokes parameters (I, Q, U, V).
+On a modern multi-core laptop, FastSpec can synthesise cool-dwarf spectra from hundreds of millions of molecular lines over the full optical-infrared range in a few minutes. Calculating the full 0.3 to 2.5 micron spectrum of a solar-type star at 10^6 resolving power requires about 10 seconds.
 
-The code is applicable across essentially the entire Hertzsprung-Russell diagram, from cool M dwarfs to hot B-type stars.
-It treats both plane-parallel and spherical model atmospheres, and synthesises atomic as well as molecular lines -- handling molecular line lists that reach hundreds of millions of transitions, as needed to model the spectra of cool stars.
-Chemical and ionisation equilibrium is obtained from the corrected and extended SME equation-of-state package; continuum opacities follow ATLAS12; and hydrogen bound-bound and bound-free absorption use the occupation-probability formalism.
-The radiative transfer equation is integrated with DELO-Bezier formal solvers in both scalar and Stokes-vector form.
+## Features
 
-Speed comes from aggressive OpenMP parallelisation, highly optimised adaptive per-line wavelength windowing, new efficient implementations of the Voigt and Faraday-Voigt profile algorithms, and a memory-capped block-processing scheme that lets arbitrarily large line lists be handled within a user-defined RAM budget.
-On a modern multi-core laptop, FastSpec can synthesise cool-dwarf spectra from hundreds of millions of molecular lines over the full optical-infrared range in few minutes. Calculating the full 0.3 to 2.5 micron spectrum of a hotter solar-type star at 10^6 resolving power requires on the order of 10 seconds.
+- **Spectra**: intensities at any set of limb angles and the disk-integrated flux, broadened by rotation, radial-tangential macroturbulence and instrumental profile.
+- **Polarised radiative transfer**: Stokes IQUV with the full 4x4 propagation matrix based on detailed Zeeman patterns.
+- **Model atmospheres**: plane-parallel and spherical models in the `.krz` format (ATLAS9/12, MARCS, LLmodels), including depth-dependent abundances; optional re-solution of the hydrostatic structure for changed abundances.
+- **Chemical equilibrium**: atoms, ions and molecules from the corrected and extended SME equation-of-state package.
+- **Atomic and molecular lines**: line lists of up to hundreds of millions of transitions; isotopic scaling with adjustable isotopic fractions.
+- **Hydrogen lines**: occupation-probability formalism with the tabulated Stark profiles of Lemke (1997) and Stehl&eacute; & Hutcheon (1999).
+- **Continuum opacity**: ATLAS12 sources, extended with H<sub>2</sub><sup>-</sup> free-free absorption, H<sub>2</sub>-H<sub>2</sub>, H<sub>2</sub>-He and H<sub>2</sub>-H collision-induced absorption, and NH photodissociation.
+- **Non-LTE lines**: line opacity and source function from departure coefficients supplied with an atomic line list.
+- **Continuum scattering**: optional coherent Thomson and Rayleigh scattering in the source function.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [README_INPUT.md](README_INPUT.md) | All keywords of the control file |
+| [README_HDF5.md](README_HDF5.md) | HDF5 formats of the line lists and the non-LTE departure coefficients |
+| [CHANGELOG.md](CHANGELOG.md) | Changes in each release |
+| [`examples/`](examples) | Ready-to-run setups with their outputs |
 
 ## Requirements
 
 - A Fortran compiler with HDF5 support. The Makefile uses `h5fc` (the HDF5
   gfortran wrapper) for the main code and `gfortran` for the equation-of-state
   routines; OpenMP is used for parallel calculations.
-- For preparing line lists and viewing results: Python3 with `numpy` and `matplotlib`.
+- For preparing line lists and viewing results: Python3 with `numpy` and `matplotlib`, and `h5py` for the line-list converters and `write_nlte.py`.
 
 ## Compiling
 
@@ -36,11 +51,13 @@ The control file sets the wavelength range and sampling, the microturbulent velo
 All keywords of the control file are described in [README_INPUT.md](README_INPUT.md).
 See the `examples/` directory for ready-to-run setups.
 
-Depending on the `save=` flags, FastSpec writes binary output files such as:
+Depending on the `save=` flags, FastSpec writes binary output files:
 
-- `fs_spec.bin`  -- intensity spectra at the requested limb angles
-- `fs_flux.bin`  -- disk-integrated flux spectrum
-- `fs_linst.bin` -- per-line strengths
+- `fs_linst.bin`  -- central depths of the retained lines
+- `fs_lineop.bin` -- line opacity
+- `fs_contop.bin` -- continuum opacity
+- `fs_spec.bin`   -- intensity spectra at the requested limb angles (Stokes IQUV in the magnetic case)
+- `fs_flux.bin`   -- disk-integrated, optionally broadened flux spectrum
 
 **Disk integration and convolution** (four arguments) reuses a pre-computed intensity file, performing only the disk-integration and convolution steps:
 
@@ -57,11 +74,14 @@ FastSpec needs two kinds of input, both referenced from the control file:
 The format is compatible with ATLAS9/12, MARCS and LLmodels atmospheres.
 MARCS model atmospheres in this format can be downloaded from [MARCS homepage](https://marcs.oreme.org).
 Both plane-parallel and spherical models are supported; a spherical model is recognised from its header and additionally carries the stellar radius and the geometric height at each depth.
+Abundances may also vary with depth (see `MODEL` in [README_INPUT.md](README_INPUT.md)).
 
 **Line lists** are read in HDF5 format, for both atomic and molecular species, plus a dedicated magnetic format (`.z` / `.zh5`) that carries the Zeeman-splitting data required for polarised synthesis.
 The Python tools in `python/` prepare these files: `vald2hdf.py` converts VALD atomic extractions to HDF5 (with `--zeeman` it writes the magnetic `.zh5` variant); `vald2z.py` writes the alternative magnetic `.z` format; and `mol2hdf.py` converts molecular lists in Turbospectrum format to single-species HDF5.
+For non-LTE synthesis, an atomic or hydrogen line list is accompanied by an HDF5 file of departure coefficients, which `write_nlte.py` writes from user-supplied own departure coefficients.
+The content of all HDF5 files is described in [README_HDF5.md](README_HDF5.md).
 
-Line lists in VALD `extract stellar` short-format are also directly supported but are less efficient in terms of disk storage and computational speed and therefore are not recommended.
+Line lists in VALD `extract stellar` format are also directly supported but are less efficient in terms of disk storage and computational speed and therefore are not recommended.
 
 ## Viewing results
 

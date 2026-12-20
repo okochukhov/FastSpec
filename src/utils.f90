@@ -3,12 +3,12 @@
 ! This file is part of FastSpec, a fast stellar spectrum synthesis code developed by
 ! Oleg Kochukhov (Uppsala University), oleg.kochukhov@physics.uu.se
 !
-! utils.f90: general-purpose utility routines - timing and time formatting, string
-! manipulation and keyword parsing, error termination, abundance table handling, species
-! name and ionisation stage parsing, vacuum-to-air wavelength conversion, isotopic
-! fraction table and isotopic fractions of molecular species, Zeeman splitting pattern
-! calculation, limb-angle quadratures and annulus areas for disk integration, progress labels
-! on a terminal.
+! utils.f90: general-purpose utility routines - timing, waiting for files and progress
+! labels on a terminal, string manipulation and keyword parsing, error termination,
+! abundance and isotope tables, species name and ionisation stage parsing, vacuum-air
+! wavelength conversion, Zeeman splitting patterns, limb-angle quadratures for disk
+! integration, and numerical helpers (cubic spline interpolation and integration weights,
+! dense linear solution, sorting).
 !
 ! =============================================================================================
 
@@ -27,6 +27,14 @@ MODULE Utils
       IMPORT :: C_INT
       INTEGER(C_INT), VALUE :: Fd
     END FUNCTION CIsatty
+  END INTERFACE
+
+  ! POSIX usleep
+  INTERFACE
+    INTEGER(C_INT) FUNCTION CUsleep(Usec) BIND(C, NAME='usleep')
+      IMPORT :: C_INT
+      INTEGER(C_INT), VALUE :: Usec
+    END FUNCTION CUsleep
   END INTERFACE
 
 CONTAINS
@@ -58,6 +66,28 @@ CONTAINS
     WRITE(*, '(A)', ADVANCE='NO') REPEAT(ACHAR(8), ProgLen) // REPEAT(' ', ProgLen) // REPEAT(ACHAR(8), ProgLen)
     ProgLen = 0
   END SUBROUTINE ProgressClear
+
+  ! Wait up to Tmax seconds for a file to appear, polling every 0.1 s
+  SUBROUTINE WaitFile(File, Tmax, Found)
+
+    CHARACTER(*), INTENT(IN) :: File
+    REAL(8), INTENT(IN) :: Tmax
+    LOGICAL, INTENT(OUT) :: Found
+    REAL(8) :: Twait
+    INTEGER(8) :: Count0, Count1, Rate
+    INTEGER(C_INT) :: Ierr
+
+    Twait = 0d0
+    CALL SYSTEM_CLOCK(Count0, Rate)
+    INQUIRE(FILE=TRIM(ADJUSTL(File)), EXIST=Found)
+    DO WHILE (.NOT. Found .AND. Twait < Tmax)
+      Ierr = CUsleep(100000_C_INT)
+      INQUIRE(FILE=TRIM(ADJUSTL(File)), EXIST=Found)
+      CALL SYSTEM_CLOCK(Count1)
+      Twait = REAL(Count1 - Count0, 8) / REAL(Rate, 8)
+    END DO
+
+  END SUBROUTINE WaitFile
 
   ! Equivalent of Intel's Dtime function; using SYSTEM_CLOCK
   REAL(4) FUNCTION MDtime(tarray, in_count) RESULT(elapsed)
@@ -745,11 +775,8 @@ CONTAINS
     ! Initialize result
     filename = ''
 
-    ! Start from the end and find the last slash
-    pos = LEN_TRIM(fullpath)
-    DO WHILE (pos > 0 .AND. fullpath(pos:pos) /= '/')
-      pos = pos - 1
-    END DO
+    ! Find the last slash
+    pos = INDEX(fullpath, '/', BACK=.TRUE.)
 
     ! Extract everything after the last slash
     filename = ADJUSTL(fullpath(pos+1:))
@@ -1443,5 +1470,187 @@ CONTAINS
     A = 0.5d0 * (X * SQRT(MAX(0d0, (R - X) * (R + X))) + R * R * ASIN(X / R))
 
   END FUNCTION SemiArea
+
+  ! Interpolation weights of the nodes Xn at X: not-a-knot cubic spline for four or more
+  ! nodes, linear for two or three; end node outside the nodes
+  SUBROUTINE SplineWeights(Xn, X, W, Outside)
+
+    REAL(8), INTENT(IN) :: Xn(:), X
+    REAL(8), INTENT(OUT) :: W(:)
+    LOGICAL, INTENT(OUT) :: Outside
+    INTEGER :: n, j
+    REAL(8) :: C(SIZE(Xn)), Wc(SIZE(Xn))
+    REAL(8) :: H, Ta, Tb
+
+    n = SIZE(Xn)
+    W = 0d0
+
+    ! outside the nodes: end node
+    Outside = (X < Xn(1) - 1d-9 .OR. X > Xn(n) + 1d-9)
+    IF (X <= Xn(1)) THEN
+      W(1) = 1d0
+      RETURN
+    ELSE IF (X >= Xn(n)) THEN
+      W(n) = 1d0
+      RETURN
+    END IF
+
+    ! interval containing X and its linear weights
+    j = 1
+    DO WHILE (X > Xn(j+1))
+      j = j + 1
+    END DO
+    H = Xn(j+1) - Xn(j)
+    Ta = (Xn(j+1) - X) / H
+    Tb = 1d0 - Ta
+    W(j) = Ta
+    W(j+1) = Tb
+    IF (n < 4) RETURN
+
+    ! cubic terms of the spline weights in interval j
+    C = 0d0
+    C(j) = H**2 / 6d0 * (Ta**3 - Ta)
+    C(j+1) = H**2 / 6d0 * (Tb**3 - Tb)
+    CALL SplineCurvWeights(Xn, C, Wc)
+    W = W + Wc
+
+  END SUBROUTINE SplineWeights
+
+  ! Weights of the integral over (X(1), X(n)) of the not-a-knot cubic spline through sorted nodes X
+  ! (trapezoid for fewer than four distinct nodes; repeated nodes get zero weight)
+  SUBROUTINE SplineIntWeights(X, W)
+
+    REAL(8), INTENT(IN) :: X(:)
+    REAL(8), INTENT(OUT) :: W(:)
+    INTEGER :: i, n, m
+    INTEGER :: Ix(SIZE(X))
+    REAL(8) :: Xx(SIZE(X)), H(SIZE(X)), C(SIZE(X)), Wt(SIZE(X)), Wc(SIZE(X))
+
+    ! distinct nodes
+    n = SIZE(X)
+    m = 1
+    Ix(1) = 1
+    Xx(1) = X(1)
+    DO i = 2, n
+      IF (X(i) - Xx(m) <= 1d-12) CYCLE
+      m = m + 1
+      Ix(m) = i
+      Xx(m) = X(i)
+    END DO
+
+    ! trapezoid weights and the second-derivative terms -h^3/24 of the spline integral
+    Wt = 0d0
+    C = 0d0
+    DO i = 1, m - 1
+      H(i) = Xx(i + 1) - Xx(i)
+      Wt(i) = Wt(i) + 0.5d0 * H(i)
+      Wt(i + 1) = Wt(i + 1) + 0.5d0 * H(i)
+      C(i) = C(i) - H(i)**3 / 24d0
+      C(i + 1) = C(i + 1) - H(i)**3 / 24d0
+    END DO
+    IF (m >= 4) THEN
+      CALL SplineCurvWeights(Xx(1:m), C(1:m), Wc(1:m))
+      Wt(1:m) = Wt(1:m) + Wc(1:m)
+    END IF
+    W = 0d0
+    DO i = 1, m
+      W(Ix(i)) = Wt(i)
+    END DO
+
+  END SUBROUTINE SplineIntWeights
+
+  ! Weights W of the node values for SUM(C * F''), F'' the second derivatives at the sorted
+  ! distinct nodes Xn (four or more) of the not-a-knot cubic spline through the values: one
+  ! solution of the transposed spline system
+  SUBROUTINE SplineCurvWeights(Xn, C, W)
+
+    REAL(8), INTENT(IN) :: Xn(:), C(:)
+    REAL(8), INTENT(OUT) :: W(:)
+    INTEGER :: n, i
+    REAL(8) :: H(SIZE(Xn)), A(SIZE(Xn), SIZE(Xn)), Z(SIZE(Xn))
+
+    n = SIZE(Xn)
+    H(1:n-1) = Xn(2:n) - Xn(1:n-1)
+
+    ! transposed spline system A^T z = C: not-a-knot rows at both ends, continuity of the
+    ! first derivative at the interior nodes
+    A = 0d0
+    A(1,1) = H(2)
+    A(2,1) = -(H(1) + H(2))
+    A(3,1) = H(1)
+    DO i = 2, n - 1
+      A(i-1,i) = H(i-1)
+      A(i,i) = 2d0 * (H(i-1) + H(i))
+      A(i+1,i) = H(i)
+    END DO
+    A(n-2,n) = H(n-1)
+    A(n-1,n) = -(H(n-2) + H(n-1))
+    A(n,n) = H(n-2)
+    Z = C
+    CALL DenseSolve(A, Z)
+
+    ! W = D^T z, D the six-fold second divided differences of the interior rows
+    W = 0d0
+    DO i = 2, n - 1
+      W(i-1) = W(i-1) + 6d0 / H(i-1) * Z(i)
+      W(i) = W(i) - 6d0 * (1d0 / H(i-1) + 1d0 / H(i)) * Z(i)
+      W(i+1) = W(i+1) + 6d0 / H(i) * Z(i)
+    END DO
+
+  END SUBROUTINE SplineCurvWeights
+
+  ! Gauss elimination with partial pivoting of A X = B for one right-hand side, result in B
+  SUBROUTINE DenseSolve(A, B)
+
+    REAL(8), INTENT(INOUT) :: A(:,:), B(:)
+    INTEGER :: n, i, k, Ip
+    REAL(8) :: F, Tb, Tmp(SIZE(B))
+
+    n = SIZE(B)
+    DO k = 1, n
+      Ip = k - 1 + MAXLOC(ABS(A(k:n, k)), 1)
+      IF (Ip /= k) THEN
+        Tmp = A(k, :)
+        A(k, :) = A(Ip, :)
+        A(Ip, :) = Tmp
+        Tb = B(k)
+        B(k) = B(Ip)
+        B(Ip) = Tb
+      END IF
+      DO i = k + 1, n
+        F = A(i, k) / A(k, k)
+        A(i, k:n) = A(i, k:n) - F * A(k, k:n)
+        B(i) = B(i) - F * B(k)
+      END DO
+    END DO
+    DO k = n, 1, -1
+      B(k) = (B(k) - SUM(A(k, k+1:n) * B(k+1:n))) / A(k, k)
+    END DO
+
+  END SUBROUTINE DenseSolve
+
+  ! Insertion sort of the values X into ascending order with their companion indices Idx
+  SUBROUTINE SortPairs(X, Idx)
+
+    REAL(8), INTENT(INOUT) :: X(:)
+    INTEGER, INTENT(INOUT) :: Idx(:)
+    INTEGER :: i, j, It
+    REAL(8) :: Xt
+
+    DO i = 2, SIZE(X)
+      Xt = X(i)
+      It = Idx(i)
+      j = i - 1
+      DO WHILE (j >= 1)
+        IF (X(j) <= Xt) EXIT
+        X(j + 1) = X(j)
+        Idx(j + 1) = Idx(j)
+        j = j - 1
+      END DO
+      X(j + 1) = Xt
+      Idx(j + 1) = It
+    END DO
+
+  END SUBROUTINE SortPairs
 
 END MODULE Utils
