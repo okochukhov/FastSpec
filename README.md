@@ -3,7 +3,7 @@
 [FastSpec](https://doi.org/10.1051/0004-6361/202662504) is a fast and versatile stellar spectrum synthesis code, written in modern Fortran and designed for both raw computational speed and broad astrophysical applicability.
 It computes emergent intensity and flux spectra from 1D model atmospheres of stars across essentially the entire Hertzsprung-Russell diagram, from cool M dwarfs to hot B-type stars.
 Spectral lines are treated in local thermodynamic equilibrium (LTE) or, with precomputed departure coefficients, in non-LTE, and in the presence of a magnetic field the code solves the full polarised radiative transfer problem for all four Stokes parameters (I, Q, U, V).
-On a modern multi-core laptop, FastSpec can synthesise cool-dwarf spectra from hundreds of millions of molecular lines over the full optical-infrared range in a few minutes. Calculating the full 0.3 to 2.5 micron spectrum of a solar-type star at 10^6 resolving power requires about 10 seconds.
+On a modern multi-core laptop, FastSpec can synthesise cool-dwarf spectra from hundreds of millions of molecular lines over the full optical-infrared range in a few minutes. Calculating the full 0.3 to 2.5 micron spectrum of a solar-type star at 10<sup>6</sup> resolving power requires about 10 seconds.
 
 ## Features
 

@@ -2,6 +2,12 @@
 
 FastSpec documentation: [README](README.md) · [Input keywords](README_INPUT.md) · [HDF5 formats](README_HDF5.md) · [Changelog](CHANGELOG.md)
 
+## changes since release 2.0
+
+### Changed
+
+- Corrections to EOS: ionisation potentials of Nb I, Tc I, Hf I, Ta I and W I updated to the NIST values; corrected partition functions of Er III and Lu II; fixed the equilibrium constants of CS<sup>-</sup> and FeO<sup>-</sup>.
+
 ## release 2.0 - code version 4.0 - 2026-12-20
 
 ### Added

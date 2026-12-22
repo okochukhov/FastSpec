@@ -45,7 +45,7 @@ CONTAINS
     REAL(4) :: AmassL(SIZE(Amass))
     REAL(4), ALLOCATABLE :: AbundL(:,:)
     LOGICAL :: IsMag, IsMol
-    REAL(8) :: EpsWl = 1d-12
+    REAL(8), PARAMETER :: EpsWl = 1d-6
     CHARACTER(8) :: Splist(Maxspl), ElMol
     CHARACTER(64) :: MolCode 
     CHARACTER(1024) :: Msg

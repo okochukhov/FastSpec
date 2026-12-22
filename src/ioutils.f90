@@ -847,6 +847,12 @@ MODULE IOUtils
         Elsel = Elsel(idx)
         Ionsel = Ionsel(idx)
 
+        ! Only unsupported ions in the window: same as an empty selection
+        IF (Nlines == 0) THEN
+          IF (PRESENT(Natom)) Natom = 0
+          RETURN
+        END IF
+
         NULLIFY(Uidx, IdxmapL)
         IF (PRESENT(Eluniq)) THEN
           IF (ASSOCIATED(Eluniq)) DEALLOCATE(Eluniq)
